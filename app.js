@@ -26,6 +26,8 @@ app.post("/msg", async (req, res) => {
   const userMessage = req.body.Body;  // WhatsApp message from the user
   const from = req.body.From;  // Sender's WhatsApp number
 
+  console.log(req.body)
+
   // Generate a unique ID for the user based on their WhatsApp number
   const userId = from;
 
