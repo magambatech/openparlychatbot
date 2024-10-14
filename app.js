@@ -62,7 +62,7 @@ app.post("/msg", async (req, res) => {
         assistant_id: assistantIdToUse,
         instructions: "You are ParlyAI. You are knowledge base focuses on the hansard documents and parliament-related documents in your memory and you will give responses based on that.",  // Your instructions here
         tools: [
-          { type: "retrieval" },  // Retrieval tool
+          { type: "file_search" },  // Retrieval tool
         ],
       }
     );
