@@ -1,0 +1,17 @@
+{
+  "name": "parlychatbot",
+  "version": "1.0.0",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js"
+  },
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.1",
+    "openai": "^4.67.3",
+    "twilio": "^5.3.3"
+  }
+}
