@@ -26,7 +26,7 @@ app.post("/msg", async (req, res) => {
   const userMessage = req.body.Body;  // WhatsApp message from the user
   const from = req.body.From;  // Sender's WhatsApp number
 
-  console.log(req.body)
+  
 
   // Generate a unique ID for the user based on their WhatsApp number
   const userId = from;
@@ -50,7 +50,7 @@ app.post("/msg", async (req, res) => {
       threadByUser[userId],  // Use the stored thread ID for this user
       {
         role: "user",
-        content: userMessage,
+        content: "List issues what was discussed in 2014",
       }
     );
     console.log("This is the message object: ", myThreadMessage, "\n");
