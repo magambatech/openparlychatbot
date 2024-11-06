@@ -17,10 +17,10 @@ const openai = new OpenAI({
 
 app.use(cors());
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 
 // WhatsApp webhook route
 app.post("/chat", async (req, res) => {
-  console.log(req.body)
   const userMessage = req.body.Body;      // Incoming message from the user
   const from = req.body.From;             // Sender's WhatsApp number
 
