@@ -26,7 +26,7 @@ app.post("/chat", async (req, res) => {
   const userMessage = req.body?.Body; // Use optional chaining to safely access properties
   const sourceMessageClient = req.body?.From;
 
-  if (!userMessage || !from) {
+  if (!userMessage || !sourceMessageClient) {
     return res.status(400).json({ error: "Invalid request: Missing message content or sender information" });
   }
 
