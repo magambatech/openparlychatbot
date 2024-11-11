@@ -15,6 +15,7 @@ const openai = new OpenAI({
   apiKey: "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",  // Replace with your OpenAI API key
 });
 
+
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -24,9 +25,6 @@ app.post("/chat", async (req, res) => {
   const userMessage = req.body.Body;      // Incoming message from the user
   const from = req.body.From;             // Sender's WhatsApp number
 
-  // Log the received message
-  console.log(`Received message from ${from}: ${userMessage}`);
-
   try {
     // Send the same message back to the user
     await twilioClient.messages.create({
@@ -34,6 +32,14 @@ app.post("/chat", async (req, res) => {
       from: twilioWhatsAppNumber,
       to: from,
     });
+
+    
+    client.messages.create({
+        from: twilioWhatsAppNumber,
+        contentSid: 'HXb5b62575e6e4ff6129ad7c8efe1f983e',
+        contentVariables: '{"1":"12/1","2":"3pm"}',
+        to: `whatsapp:${from}`
+    }).then(message => console.log(message.sid)).done();
 
     res.status(200).send('Message processed');
   } catch (error) {
