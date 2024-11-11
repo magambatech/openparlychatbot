@@ -34,7 +34,7 @@ app.post("/chat", async (req, res) => {
     });
 
     
-    client.messages.create({
+    await twilioClient.messages.create({
         from: twilioWhatsAppNumber,
         contentSid: 'HXb5b62575e6e4ff6129ad7c8efe1f983e',
         contentVariables: '{"1":"12/1","2":"3pm"}',
