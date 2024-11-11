@@ -100,7 +100,7 @@ async function processUserMessage(userId, userMessage, res) {
       await twilioClient.messages.create({
         body: chunk,
         from: twilioWhatsAppNumber,
-        to: `whatsapp:${userId}`,
+        to: userId,
       }).then(message => console.log("Message SID:", message.sid));
     }
 
