@@ -4,7 +4,10 @@ const OpenAI = require("openai");
 const twilio = require("twilio");
 
 const app = express();
+const threadByUser = {}; // Store thread IDs by user
 
+const assistantIdToUse = "asst_sNgyGhewpgejveQbTsigaUGw"; // Replace with your assistant ID
+const modelToUse = "gpt-4o-mini"; // Specify the model you want to use
 const twilioAccountSid = 'AC5ca4c3a45023fa5a0976964cd381c6f2';  // Replace with your Twilio Account SID
 const twilioAuthToken = 'f092d1a21223aab157fd440978e85c55' //'MBJ4DQmSicZYLwR2FOXdkuBuAlBU1s9V';    // Replace with your Twilio Auth Token
 const twilioWhatsAppNumber = 'whatsapp:+14155238886';
@@ -21,6 +24,78 @@ app.use(express.urlencoded({ extended: true }));
 
 app.use(express.json());
 
+
+async function processUserMessage(userId, userMessage, res) {
+  // Check if user has an existing thread; if not, create a new one
+  if (!threadByUser[userId]) {
+    try {
+      const myThread = await openai.beta.threads.create();
+      threadByUser[userId] = myThread.id; // Store the thread ID for this user
+    } catch (error) {
+      console.error("Error creating thread:", error);
+      res.status(500).json({ error: "Internal server error" });
+      return;
+    }
+  }
+
+  try {
+    // Add the user's message to the thread
+    const myThreadMessage = await openai.beta.threads.messages.create(
+      threadByUser[userId], // Use the stored thread ID for this user
+      {
+        role: "user",
+        content: userMessage,
+      }
+    );
+
+    // Run the assistant
+    const myRun = await openai.beta.threads.runs.create(
+      threadByUser[userId], // Use the stored thread ID for this user
+      {
+        assistant_id: assistantIdToUse,
+        tools: [{ type: "file_search" }], // Add any tools here
+      }
+    );
+
+    // Function to retrieve run status until it is completed
+    const retrieveRun = async () => {
+      let keepRetrievingRun;
+
+      while (myRun.status !== "completed") {
+        keepRetrievingRun = await openai.beta.threads.runs.retrieve(
+          threadByUser[userId],
+          myRun.id
+        );
+
+        console.log(`Run status: ${keepRetrievingRun.status}`);
+        if (keepRetrievingRun.status === "completed") break;
+      }
+    };
+
+    await retrieveRun(); // Wait for the run to complete
+
+    // Retrieve the assistant's response
+    const allMessages = await openai.beta.threads.messages.list(
+      threadByUser[userId]
+    );
+
+    // Send the assistant's response back to the user
+    const assistantMessage = allMessages.data[0].content[0].text.value
+
+    const message1 = await twilioClient.messages.create({
+      body: assistantMessage,
+      from: twilioWhatsAppNumber,
+      to: userId,
+    }).then(message => console.log(message.sid));
+
+    res.status(200).send('Message processed');
+
+  } catch (error) {
+    console.error("Error:", error);
+    res.status(500).json({ error: "Internal server error" });
+  }
+}
+
 app.post("/chat", async (req, res) => {
   const userMessage = req.body?.Body; // Use optional chaining to safely access properties
   const sourceMessageClient = req.body?.From;
@@ -30,13 +105,7 @@ app.post("/chat", async (req, res) => {
   }
 
   try {
-    const message1 = await twilioClient.messages.create({
-      body: userMessage,
-      from: twilioWhatsAppNumber,
-      to: sourceMessageClient,
-    }).then(message => console.log(message.sid));
-
-    res.status(200).send('Message processed');
+    processUserMessage(sourceMessageClient, userMessage, res)
   } catch (error) {
     console.error("Error sending message:", error);
     res.status(500).json({ error: "Internal server error" });
