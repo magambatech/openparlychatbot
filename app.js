@@ -38,15 +38,6 @@ app.post("/chat", async (req, res) => {
       to: from,
     });
 
-    console.log("First message sent, SID:", message1.sid);
-
-    // Second message with content SID
-    const message2 = await twilioClient.messages.create({
-      from: twilioWhatsAppNumber,
-      contentSid: 'HXb5b62575e6e4ff6129ad7c8efe1f983e',
-      to: `whatsapp:${from}`,
-    });
-
     console.log("Second message sent, SID:", message2.sid);
 
     res.status(200).send('Message processed');
