@@ -25,6 +25,16 @@ app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
 
 
+// Function to split a long message into chunks
+function splitMessage(message, chunkSize = 1550) {
+  const chunks = [];
+  for (let i = 0; i < message.length; i += chunkSize) {
+    chunks.push(message.substring(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+// Function to process the user's message
 async function processUserMessage(userId, userMessage, res) {
   // Check if user has an existing thread; if not, create a new one
   if (!threadByUser[userId]) {
@@ -79,14 +89,20 @@ async function processUserMessage(userId, userMessage, res) {
       threadByUser[userId]
     );
 
-    // Send the assistant's response back to the user
-    const assistantMessage = allMessages.data[0].content[0].text.value
+    // Get the assistant's response
+    const assistantMessage = allMessages.data[0].content[0].text.value;
 
-    const message1 = await twilioClient.messages.create({
-      body: assistantMessage,
-      from: twilioWhatsAppNumber,
-      to: userId,
-    }).then(message => console.log(message.sid));
+    // Split the assistant's response into chunks of 1600 characters
+    const messageChunks = splitMessage(assistantMessage);
+
+    // Send each chunk sequentially via Twilio
+    for (const chunk of messageChunks) {
+      await twilioClient.messages.create({
+        body: chunk,
+        from: twilioWhatsAppNumber,
+        to: `whatsapp:${userId}`,
+      }).then(message => console.log("Message SID:", message.sid));
+    }
 
     res.status(200).send('Message processed');
 
