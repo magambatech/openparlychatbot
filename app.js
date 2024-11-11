@@ -20,26 +20,34 @@ app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// WhatsApp webhook route
+app.use(express.json());
+
 app.post("/chat", async (req, res) => {
-  const userMessage = req.body.Body;      // Incoming message from the user
-  const from = req.body.From;             // Sender's WhatsApp number
+  const userMessage = req.body?.Body; // Use optional chaining to safely access properties
+  const from = req.body?.From;
+
+  if (!userMessage || !from) {
+    return res.status(400).json({ error: "Invalid request: Missing message content or sender information" });
+  }
 
   try {
-    // Send the same message back to the user
-    await twilioClient.messages.create({
+    // First message
+    const message1 = await twilioClient.messages.create({
       body: userMessage,
       from: twilioWhatsAppNumber,
       to: from,
     });
 
-    
-    await twilioClient.messages.create({
-        from: twilioWhatsAppNumber,
-        contentSid: 'HXb5b62575e6e4ff6129ad7c8efe1f983e',
-        contentVariables: '{"1":"12/1","2":"3pm"}',
-        to: `whatsapp:${from}`
-    }).then(message => console.log(message.sid)).done();
+    console.log("First message sent, SID:", message1.sid);
+
+    // Second message with content SID
+    const message2 = await twilioClient.messages.create({
+      from: twilioWhatsAppNumber,
+      contentSid: 'HXb5b62575e6e4ff6129ad7c8efe1f983e',
+      to: `whatsapp:${from}`,
+    });
+
+    console.log("Second message sent, SID:", message2.sid);
 
     res.status(200).send('Message processed');
   } catch (error) {
