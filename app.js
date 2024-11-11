@@ -5,7 +5,6 @@ const twilio = require("twilio");
 
 const app = express();
 
-// Twilio setup
 const twilioAccountSid = 'AC5ca4c3a45023fa5a0976964cd381c6f2';  // Replace with your Twilio Account SID
 const twilioAuthToken = 'f092d1a21223aab157fd440978e85c55' //'MBJ4DQmSicZYLwR2FOXdkuBuAlBU1s9V';    // Replace with your Twilio Auth Token
 const twilioWhatsAppNumber = 'whatsapp:+14155238886';
