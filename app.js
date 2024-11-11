@@ -24,18 +24,17 @@ app.use(express.json());
 
 app.post("/chat", async (req, res) => {
   const userMessage = req.body?.Body; // Use optional chaining to safely access properties
-  const from = req.body?.From;
+  const sourceMessageClient = req.body?.From;
 
   if (!userMessage || !from) {
     return res.status(400).json({ error: "Invalid request: Missing message content or sender information" });
   }
 
   try {
-    // First message
     const message1 = await twilioClient.messages.create({
       body: userMessage,
       from: twilioWhatsAppNumber,
-      to: from,
+      to: sourceMessageClient,
     }).then(message => console.log(message.sid)).done();
 
     res.status(200).send('Message processed');
@@ -48,5 +47,5 @@ app.post("/chat", async (req, res) => {
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`);
+  console.log(`SERVER [LISTEN]:: ${PORT}`);
 });
