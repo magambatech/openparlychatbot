@@ -36,9 +36,7 @@ app.post("/chat", async (req, res) => {
       body: userMessage,
       from: twilioWhatsAppNumber,
       to: from,
-    });
-
-    console.log("Second message sent, SID:", message2.sid);
+    }).then(message => console.log(message.sid)).done();
 
     res.status(200).send('Message processed');
   } catch (error) {
