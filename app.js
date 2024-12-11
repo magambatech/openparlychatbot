@@ -132,7 +132,7 @@ async function processUserMessage(userId, userMessage, res) {
 }
 
 app.post("/chatv2", (req, res) => {
-  console.log(req.body?.Body)
+  console.log(req.body)
   res.json({})
 })
 
