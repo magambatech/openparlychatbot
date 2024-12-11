@@ -102,7 +102,7 @@ async function processUserMessage(userId, userMessage, res) {
         view_once: false,
         body: messageChunk,
         to: userId
-      }).then(({ data }) => console.log(data))
+      }).then(({ data }) => {})
         .catch(err => console.error(err));
 
     }
@@ -113,7 +113,9 @@ async function processUserMessage(userId, userMessage, res) {
 
   } catch (error) {
     console.error("Error:", error);
-    res.status(500).json({ error: "Internal server error" });
+    if(res){
+      res.status(500).json({ error: "Internal server error" });
+    }
   }
 }
 
