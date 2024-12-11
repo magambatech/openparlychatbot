@@ -93,21 +93,24 @@ async function processUserMessage(userId, userMessage, res) {
       threadByUser[userId]
     );
 
+    let messageChunk = ""
+
     // Get the assistant's response
     const assistantMessage = allMessages.data[0].content[0].text.value;
 
     // Split the assistant's response into chunks of 1600 characters
     const messageChunks = splitMessage(assistantMessage);
 
-    console.log(userId)
-
     // Send each chunk sequentially via Twilio
     for (const chunk of messageChunks) {
       
+      const pattern = /【\d+†source】/g; // Regex to remove citations from messages
+      const messageChunk = chunk.replace(pattern, '');
+
       whapi.sendMessageText({
         typing_time: 1.5,
         view_once: false,
-        body: chunk,
+        body: messageChunk,
         to: userId
       }).then(({ data }) => console.log(data))
         .catch(err => console.error(err));
