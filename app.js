@@ -5,7 +5,8 @@ const OpenAI = require("openai");
 const bodyParser = require('body-parser');
 const whapi = require("@api/whapi")
 
-const threadByUser = {}; // Store thread IDs by user
+const threadByUser = new Map();
+const CACHE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 
 const assistantIdToUse = "asst_sNgyGhewpgejveQbTsigaUGw"; // Replace with your assistant ID
 const whapiToken = 'jcTb8bNFHaWZCv2wQphc7FKpudk37q1B'
@@ -31,92 +32,84 @@ function splitMessage(message, chunkSize = 1550) {
   return chunks;
 }
 
+// Utility function to cache thread IDs
+const cacheThread = (userId, threadId) => {
+  threadByUser.set(userId, threadId);
+  setTimeout(() => threadByUser.delete(userId), CACHE_TIMEOUT_MS);
+};
+
+// Utility function for exponential backoff polling
+const retrieveRunWithBackoff = async (userId, runId, retryDelay = 1000) => {
+  while (true) {
+    const runStatus = await openai.beta.threads.runs.retrieve(
+      threadByUser.get(userId),
+      runId
+    );
+
+    console.log(`Run status: ${runStatus.status}`);
+    if (runStatus.status === "completed") return runStatus;
+
+    // Exponential backoff with a cap
+    await new Promise(resolve => setTimeout(resolve, Math.min(retryDelay, 5000)));
+    retryDelay *= 2; // Double the delay for the next retry
+  }
+};
+
 // Function to process the user's message
 async function processUserMessage(userId, userMessage, res) {
-  // Check if user has an existing thread; if not, create a new one
-  if (!threadByUser[userId]) {
-    try {
-      const myThread = await openai.beta.threads.create();
-      threadByUser[userId] = myThread.id; // Store the thread ID for this user
-    } catch (error) {
-      console.error("Error creating thread:", error);
-      res.status(500).json({ error: "Internal server error" });
-      return;
-    }
-  }
-
   try {
+    // Ensure thread exists for the user
+    if (!threadByUser.has(userId)) {
+      const myThread = await openai.beta.threads.create();
+      cacheThread(userId, myThread.id);
+    }
+
+    const threadId = threadByUser.get(userId);
+
     // Add the user's message to the thread
-    const myThreadMessage = await openai.beta.threads.messages.create(
-      threadByUser[userId], // Use the stored thread ID for this user
-      {
-        role: "user",
-        content: userMessage,
-      }
-    );
+    await openai.beta.threads.messages.create(threadId, {
+      role: "user",
+      content: userMessage,
+    });
 
-    // Run the assistant
-    const myRun = await openai.beta.threads.runs.create(
-      threadByUser[userId], // Use the stored thread ID for this user
-      {
-        assistant_id: assistantIdToUse,
-        tools: [{ type: "file_search" }], // Add any tools here
-      }
-    );
+    // Start the assistant run
+    const myRun = await openai.beta.threads.runs.create(threadId, {
+      assistant_id: assistantIdToUse,
+      tools: [{ type: "file_search" }],
+    });
 
-    // Function to retrieve run status until it is completed
-    const retrieveRun = async () => {
-      let keepRetrievingRun;
-
-      while (myRun.status !== "completed") {
-        keepRetrievingRun = await openai.beta.threads.runs.retrieve(
-          threadByUser[userId],
-          myRun.id
-        );
-
-        console.log(`Run status: ${keepRetrievingRun.status}`);
-        if (keepRetrievingRun.status === "completed") break;
-      }
-    };
-
-    await retrieveRun(); // Wait for the run to complete
+    // Wait for the assistant run to complete
+    await retrieveRunWithBackoff(userId, myRun.id);
 
     // Retrieve the assistant's response
-    const allMessages = await openai.beta.threads.messages.list(
-      threadByUser[userId]
-    );
-
-    let messageChunk = ""
-
-    // Get the assistant's response
+    const allMessages = await openai.beta.threads.messages.list(threadId);
     const assistantMessage = allMessages.data[0].content[0].text.value;
 
     // Split the assistant's response into chunks of 1600 characters
     const messageChunks = splitMessage(assistantMessage);
 
-    // Send each chunk sequentially via Twilio
-    for (const chunk of messageChunks) {
-      
-      const pattern = /【\d+†source】/g; // Regex to remove citations from messages
-      const messageChunk = chunk.replace(pattern, '');
+    // Send all message chunks concurrently
+    await Promise.all(
+      messageChunks.map(chunk =>
+        whapi
+          .sendMessageText({
+            typing_time: 1.5,
+            view_once: false,
+            body: chunk,
+            to: userId,
+          })
+          .catch(err => console.error("Twilio message error:", err))
+      )
+    );
 
-      whapi.sendMessageText({
-        typing_time: 1.5,
-        view_once: false,
-        body: messageChunk,
-        to: userId
-      }).then(({ data }) => console.log(data))
-        .catch(err => console.error(err));
-
+    if (res) {
+      res.status(200).send("Message processed");
     }
-
-    if(res){
-      res.status(200).send('Message processed');
-    }
-
   } catch (error) {
-    console.error("Error:", error);
-    res.status(500).json({ error: "Internal server error" });
+    console.error("Error processing user message:", error);
+    if (res) {
+      res.status(500).json({ error: "Internal server error" });
+    }
   }
 }
 
