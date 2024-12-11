@@ -129,44 +129,51 @@ async function processUserMessage(userId, userMessage, res) {
   }
 }
 
-app.post('/chatv2', (req, res) => {
+app.post('/chat', async (req, res) => {
   const messages = req.body.messages;
-  
-  messages.forEach(message => {
-      if (!message.from_me) {
 
-          const userMessage =  message.text.body; // Use optional chaining to safely access properties
-          const sourceMessageClient = message.chat_id.split('@')[0];
-
-          if (!userMessage || !sourceMessageClient) {
-            return res.status(400).json({ error: "Invalid request: Missing message content or sender information" });
-          }
-
-          try {
-            processUserMessage(sourceMessageClient, userMessage, res)
-          } catch (error) {
-            console.error("Error sending message:", error);
-            res.status(500).json({ error: "Internal server error" });
-          }
-          
-          // Further processing: Database insertion, email forwarding, etc.
-      }
-  });
-
-});
-
-app.post("/chat", async (req, res) => {
-  const userMessage = req.body?.Body; // Use optional chaining to safely access properties
-  const sourceMessageClient = req.body?.From;
-
-  if (!userMessage || !sourceMessageClient) {
-    return res.status(400).json({ error: "Invalid request: Missing message content or sender information" });
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return res.status(400).json({ error: "Invalid request: Messages must be a non-empty array" });
   }
 
   try {
-    processUserMessage(sourceMessageClient, userMessage, res)
+    // Process all messages in parallel using Promise.all
+    const results = await Promise.all(
+      messages.map(async (message) => {
+        if (message.from_me) {
+          return { status: "ignored", reason: "Message is from self" };
+        }
+
+        const userMessage = message.text?.body; // Use optional chaining
+        const sourceMessageClient = message.chat_id?.split('@')[0];
+
+        if (!userMessage || !sourceMessageClient) {
+          return { status: "skipped", reason: "Invalid content or sender" };
+        }
+
+        try {
+          await processUserMessage(sourceMessageClient, userMessage);
+          return { status: "processed", sourceMessageClient };
+        } catch (error) {
+          console.error("Error processing message:", error);
+          return { status: "error", sourceMessageClient, error: error.message };
+        }
+      })
+    );
+
+    // Summarize the results
+    const successful = results.filter(r => r.status === "processed").length;
+    const errors = results.filter(r => r.status === "error");
+    const skipped = results.filter(r => r.status === "skipped");
+
+    // Send a single response after all processing
+    res.json({
+      message: "Processing completed",
+      summary: { successful, errors: errors.length, skipped: skipped.length },
+      details: results,
+    });
   } catch (error) {
-    console.error("Error sending message:", error);
+    console.error("Unexpected error during message processing:", error);
     res.status(500).json({ error: "Internal server error" });
   }
 });
