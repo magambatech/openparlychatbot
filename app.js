@@ -131,6 +131,11 @@ async function processUserMessage(userId, userMessage, res) {
   }
 }
 
+app.post("/chatv2", (req, res) => {
+  console.log(req.body?.Body)
+  res.json({})
+})
+
 app.post("/chat", async (req, res) => {
   const userMessage = req.body?.Body; // Use optional chaining to safely access properties
   const sourceMessageClient = req.body?.From;
