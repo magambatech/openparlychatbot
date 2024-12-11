@@ -99,6 +99,8 @@ async function processUserMessage(userId, userMessage, res) {
     // Split the assistant's response into chunks of 1600 characters
     const messageChunks = splitMessage(assistantMessage);
 
+    console.log(userId)
+
     // Send each chunk sequentially via Twilio
     for (const chunk of messageChunks) {
       
@@ -106,7 +108,7 @@ async function processUserMessage(userId, userMessage, res) {
         typing_time: 1.5,
         view_once: false,
         body: chunk,
-        to: '263718832523@s.whatsapp.net'
+        to: userId
       }).then(({ data }) => console.log(data))
         .catch(err => console.error(err));
 
@@ -132,16 +134,25 @@ app.post('/chatv2', (req, res) => {
   
   messages.forEach(message => {
       if (!message.from_me) {
-          const chat_id = message.chat_id.split('@')[0];  // Extracting phone number from chat_id
-          const text = message.text.body;
-          
-          console.log(`Received message from ${chat_id}: ${text}`);
+
+          const userMessage =  message.text.body; // Use optional chaining to safely access properties
+          const sourceMessageClient = message.chat_id.split('@')[0];
+
+          if (!userMessage || !sourceMessageClient) {
+            return res.status(400).json({ error: "Invalid request: Missing message content or sender information" });
+          }
+
+          try {
+            processUserMessage(sourceMessageClient, userMessage, res)
+          } catch (error) {
+            console.error("Error sending message:", error);
+            res.status(500).json({ error: "Internal server error" });
+          }
           
           // Further processing: Database insertion, email forwarding, etc.
       }
   });
 
-  res.status(200).json({ status: 'success' });
 });
 
 app.post("/chat", async (req, res) => {
