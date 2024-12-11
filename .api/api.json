@@ -1,0 +1,11 @@
+{
+  "version": "1.0",
+  "apis": [
+    {
+      "identifier": "whapi",
+      "source": "@whapi/v1.8.5#1j02ernm49oyaxl",
+      "integrity": "sha512-S1QxRZwuE81XX7RVr/uCxKDYSp/FsZ4rlCwnGFvhCTynwfVgrEsel4ThQsVwrDa1jqlhr+LnNEyIGR3gygr25A==",
+      "installerVersion": "6.1.2"
+    }
+  ]
+}

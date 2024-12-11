@@ -3,6 +3,7 @@ const express = require("express");
 const cors = require("cors");
 const OpenAI = require("openai");
 const twilio = require("twilio");
+const whapi = require("@api/whapi")
 
 const app = express();
 const threadByUser = {}; // Store thread IDs by user
@@ -12,11 +13,17 @@ const modelToUse = "gpt-4o-mini"; // Specify the model you want to use
 const twilioAccountSid = 'AC5ca4c3a45023fa5a0976964cd381c6f2';  // Replace with your Twilio Account SID
 const twilioAuthToken = 'f092d1a21223aab157fd440978e85c55' //'MBJ4DQmSicZYLwR2FOXdkuBuAlBU1s9V';    // Replace with your Twilio Auth Token
 const twilioWhatsAppNumber = 'whatsapp:+14155238886';
+const whapiToken = 'jcTb8bNFHaWZCv2wQphc7FKpudk37q1B'
+
+
 const twilioClient = twilio(twilioAccountSid, twilioAuthToken);
 
 const openai = new OpenAI({
   apiKey: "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",  // Replace with your OpenAI API key
 });
+
+whapi.auto(whapiToken)
+
 
 
 app.use(cors());
@@ -98,12 +105,23 @@ async function processUserMessage(userId, userMessage, res) {
 
     // Send each chunk sequentially via Twilio
     for (const chunk of messageChunks) {
-      await twilioClient.messages.create({
+      
+      whapi.sendMessageText({
+        typing_time: 1.5,
+        view_once: false,
+        body: chunk,
+        to: '263718832523@s.whatsapp.net'
+      }).then(({ data }) => console.log(data))
+        .catch(err => console.error(err));
+
+      /*await twilioClient.messages.create({
         body: chunk,
         from: twilioWhatsAppNumber,
         to: userId,
-      }).then(message => console.log("Message SID:", message.sid));
+      }).then(message => console.log("Message SID:", message.sid));*/
+
     }
+
 
     res.status(200).send('Message processed');
 
