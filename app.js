@@ -122,9 +122,10 @@ async function processUserMessage(userId, userMessage, res) {
       }).then(message => console.log("Message SID:", message.sid));*/
 
     }
-
-
-    res.status(200).send('Message processed');
+    
+    if(res){
+      res.status(200).send('Message processed');
+    }
 
   } catch (error) {
     console.error("Error:", error);
