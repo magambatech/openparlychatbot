@@ -22,7 +22,7 @@ const openai = new OpenAI({
   apiKey: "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",  // Replace with your OpenAI API key
 });
 
-whapi.auto(whapiToken)
+whapi.auth(whapiToken)
 
 
 
