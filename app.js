@@ -22,14 +22,54 @@ app.use(bodyParser.json());
 app.use(express.json());
 
 
-// Function to split a long message into chunks
 function splitMessage(message, chunkSize = 1550) {
   const chunks = [];
-  for (let i = 0; i < message.length; i += chunkSize) {
-    chunks.push(message.substring(i, i + chunkSize));
+  let currentChunk = "";
+
+  // Split the message by newlines first
+  const lines = message.split("\n");
+
+  for (const line of lines) {
+    // Check if the current line fits into the current chunk
+    if ((currentChunk + line).length > chunkSize) {
+      chunks.push(currentChunk.trim()); // Push the current chunk
+      currentChunk = ""; // Start a new chunk
+    }
+
+    // If the line itself is too long, split it further
+    if (line.length > chunkSize) {
+      const subChunks = splitByLength(line, chunkSize); // Helper function to split long lines
+      if (currentChunk) {
+        chunks.push(currentChunk.trim());
+        currentChunk = "";
+      }
+      chunks.push(...subChunks);
+    } else {
+      currentChunk += line + "\n";
+    }
   }
+
+  // Push any remaining content
+  if (currentChunk.trim()) {
+    chunks.push(currentChunk.trim());
+  }
+
   return chunks;
 }
+
+// Helper function to split long lines into smaller chunks
+function splitByLength(text, length) {
+  const subChunks = [];
+  let start = 0;
+
+  while (start < text.length) {
+    subChunks.push(text.substring(start, start + length));
+    start += length;
+  }
+
+  return subChunks;
+}
+
 
 // Function to process the user's message
 async function processUserMessage(userId, userMessage, res) {
