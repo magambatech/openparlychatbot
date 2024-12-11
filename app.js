@@ -3,6 +3,7 @@ const express = require("express");
 const cors = require("cors");
 const OpenAI = require("openai");
 const twilio = require("twilio");
+const bodyParser = require('body-parser');
 const whapi = require("@api/whapi")
 
 const app = express();
@@ -14,22 +15,17 @@ const twilioAccountSid = 'AC5ca4c3a45023fa5a0976964cd381c6f2';  // Replace with 
 const twilioAuthToken = 'f092d1a21223aab157fd440978e85c55' //'MBJ4DQmSicZYLwR2FOXdkuBuAlBU1s9V';    // Replace with your Twilio Auth Token
 const twilioWhatsAppNumber = 'whatsapp:+14155238886';
 const whapiToken = 'jcTb8bNFHaWZCv2wQphc7FKpudk37q1B'
-
+const openAIAPIKey = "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"
 
 const twilioClient = twilio(twilioAccountSid, twilioAuthToken);
 
-const openai = new OpenAI({
-  apiKey: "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",  // Replace with your OpenAI API key
-});
+const openai = new OpenAI({apiKey : openAIAPIKey});
 
 whapi.auth(whapiToken)
-
-
-
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
-
+app.use(bodyParser.json());
 app.use(express.json());
 
 
@@ -131,10 +127,22 @@ async function processUserMessage(userId, userMessage, res) {
   }
 }
 
-app.post("/chatv2", (req, res) => {
-  console.log(req.body)
-  res.json({})
-})
+app.post('/chatv2', (req, res) => {
+  const messages = req.body.messages;
+  
+  messages.forEach(message => {
+      if (!message.from_me) {
+          const chat_id = message.chat_id.split('@')[0];  // Extracting phone number from chat_id
+          const text = message.text.body;
+          
+          console.log(`Received message from ${chat_id}: ${text}`);
+          
+          // Further processing: Database insertion, email forwarding, etc.
+      }
+  });
+
+  res.status(200).json({ status: 'success' });
+});
 
 app.post("/chat", async (req, res) => {
   const userMessage = req.body?.Body; // Use optional chaining to safely access properties
