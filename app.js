@@ -1,45 +1,50 @@
-
 const express = require("express");
 const cors = require("cors");
 const OpenAI = require("openai");
-const bodyParser = require('body-parser');
-const whapi = require("@api/whapi")
-
-const threadByUser = {}; // Store thread IDs by user
+const whapi = require("@api/whapi");
 
 const assistantIdToUse = "asst_sNgyGhewpgejveQbTsigaUGw"; // Replace with your assistant ID
-const whapiToken = 'jcTb8bNFHaWZCv2wQphc7FKpudk37q1B'
+const whapiToken = 'jcTb8bNFHaWZCv2wQphc7FKpudk37q1B';
 const openAIAPIKey = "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"
 
-const openai = new OpenAI({apiKey : openAIAPIKey});
-const app = express();
+const openai = new OpenAI({ apiKey: openAIAPIKey });
+whapi.auth(whapiToken);
 
-whapi.auth(whapiToken)
+const app = express();
 app.use(cors());
 app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.use(bodyParser.json());
-app.use(express.json());
 
+// Store thread IDs by user to reduce repeated thread creation
+const threadByUser = new Map();
 
+// Helper function to split very long lines into smaller parts
+function splitByLength(text, length) {
+  const subChunks = [];
+  for (let i = 0; i < text.length; i += length) {
+    subChunks.push(text.substring(i, i + length));
+  }
+  return subChunks;
+}
+
+// Enhanced message splitter considering newlines and max length
 function splitMessage(message, chunkSize = 1550) {
   const chunks = [];
+  const lines = message.replace(/\【.*?】/g, "").split("\n");
   let currentChunk = "";
 
-  // Split the message by newlines first
-  const lines = message.split("\n");
-
   for (const line of lines) {
-    // Check if the current line fits into the current chunk
-    if ((currentChunk + line).length > chunkSize) {
-      chunks.push(currentChunk.trim()); // Push the current chunk
-      currentChunk = ""; // Start a new chunk
+    if ((currentChunk.length + line.length) > chunkSize) {
+      if (currentChunk.trim()) {
+        chunks.push(currentChunk.trim());
+        currentChunk = "";
+      }
     }
 
-    // If the line itself is too long, split it further
     if (line.length > chunkSize) {
-      const subChunks = splitByLength(line, chunkSize); // Helper function to split long lines
-      if (currentChunk) {
+      // Split the long line into smaller chunks
+      const subChunks = splitByLength(line, chunkSize);
+      // If there's something in currentChunk, push it first
+      if (currentChunk.trim()) {
         chunks.push(currentChunk.trim());
         currentChunk = "";
       }
@@ -49,7 +54,6 @@ function splitMessage(message, chunkSize = 1550) {
     }
   }
 
-  // Push any remaining content
   if (currentChunk.trim()) {
     chunks.push(currentChunk.trim());
   }
@@ -57,149 +61,115 @@ function splitMessage(message, chunkSize = 1550) {
   return chunks;
 }
 
-// Helper function to split long lines into smaller chunks
-function splitByLength(text, length) {
-  const subChunks = [];
-  let start = 0;
-
-  while (start < text.length) {
-    subChunks.push(text.substring(start, start + length));
-    start += length;
-  }
-
-  return subChunks;
+// Retrieve run status with a short delay to reduce CPU usage under heavy load
+async function retrieveRun(threadId, runId) {
+  let runStatus;
+  do {
+    const runData = await openai.beta.threads.runs.retrieve(threadId, runId);
+    runStatus = runData.status;
+    if (runStatus !== "completed") {
+      // Introduce a short delay before re-checking to reduce CPU load
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
+  } while (runStatus !== "completed");
 }
 
-
-// Function to process the user's message
+// Process a single user message and respond accordingly
 async function processUserMessage(userId, userMessage, res) {
-  // Check if user has an existing thread; if not, create a new one
-  if (!threadByUser[userId]) {
+  // Ensure user has a thread
+  if (!threadByUser.has(userId)) {
     try {
       const myThread = await openai.beta.threads.create();
-      threadByUser[userId] = myThread.id; // Store the thread ID for this user
+      threadByUser.set(userId, myThread.id);
     } catch (error) {
       console.error("Error creating thread:", error);
-      res.status(500).json({ error: "Internal server error" });
+      if (res) res.status(500).json({ error: "Internal server error" });
       return;
     }
   }
 
+  const threadId = threadByUser.get(userId);
+
   try {
-    // Add the user's message to the thread
-    const myThreadMessage = await openai.beta.threads.messages.create(
-      threadByUser[userId], // Use the stored thread ID for this user
-      {
-        role: "user",
-        content: userMessage,
-      }
-    );
+    // Add user's message to thread
+    await openai.beta.threads.messages.create(threadId, { role: "user", content: userMessage });
 
     // Run the assistant
-    const myRun = await openai.beta.threads.runs.create(
-      threadByUser[userId], // Use the stored thread ID for this user
-      {
-        assistant_id: assistantIdToUse,
-        tools: [{ type: "file_search" }], // Add any tools here
-      }
-    );
+    const myRun = await openai.beta.threads.runs.create(threadId, {
+      assistant_id: assistantIdToUse,
+      tools: [{ type: "file_search" }]
+    });
 
-    // Function to retrieve run status until it is completed
-    const retrieveRun = async () => {
-      let keepRetrievingRun;
-
-      while (myRun.status !== "completed") {
-        keepRetrievingRun = await openai.beta.threads.runs.retrieve(
-          threadByUser[userId],
-          myRun.id
-        );
-
-        console.log(`Run status: ${keepRetrievingRun.status}`);
-        if (keepRetrievingRun.status === "completed") break;
-      }
-    };
-
-    await retrieveRun(); // Wait for the run to complete
+    // Wait for assistant run to complete
+    await retrieveRun(threadId, myRun.id);
 
     // Retrieve the assistant's response
-    const allMessages = await openai.beta.threads.messages.list(
-      threadByUser[userId]
-    );
+    const allMessages = await openai.beta.threads.messages.list(threadId);
 
-    let messageChunk = ""
-
-    // Get the assistant's response
     const assistantMessage = allMessages.data[0].content[0].text.value;
-
-    // Split the assistant's response into chunks of 1600 characters
     const messageChunks = splitMessage(assistantMessage);
 
-    // Send each chunk sequentially via Twilio
-    for (const messageChunk of messageChunks) {
-      
-      whapi.sendMessageText({
-        typing_time: 1.5,
-        view_once: false,
-        body: messageChunk,
-        to: userId
-      }).then(({ data }) => {})
-        .catch(err => console.error(err));
+    // Send all chunks concurrently to improve throughput
+    await Promise.all(
+      messageChunks.map(chunk =>
+        whapi.sendMessageText({
+          typing_time: 1.5,
+          view_once: false,
+          body: chunk,
+          to: userId
+        }).catch(err => console.error("Send message error:", err))
+      )
+    );
 
-    }
-
-    if(res){
+    if (res) {
       res.status(200).send('Message processed');
     }
-
   } catch (error) {
-    console.error("Error:", error);
-    if(res){
+    console.error("Error processing user message:", error);
+    if (res) {
       res.status(500).json({ error: "Internal server error" });
     }
   }
 }
 
 app.post('/chat', async (req, res) => {
-  const messages = req.body.messages;
+  const { messages } = req.body;
 
   if (!Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({ error: "Invalid request: Messages must be a non-empty array" });
   }
 
   try {
-    // Process all messages in parallel using Promise.all
-    const results = await Promise.all(
-      messages.map(async (message) => {
-        if (message.from_me) {
-          return { status: "ignored", reason: "Message is from self" };
-        }
+    // Use Promise.all for concurrent processing of messages
+    const results = await Promise.all(messages.map(async (message) => {
+      if (message.from_me) {
+        return { status: "ignored", reason: "Message is from self" };
+      }
 
-        const userMessage = message.text?.body; // Use optional chaining
-        const sourceMessageClient = message.chat_id?.split('@')[0];
+      const userMessage = message.text?.body;
+      const sourceMessageClient = message.chat_id?.split('@')[0];
 
-        if (!userMessage || !sourceMessageClient) {
-          return { status: "skipped", reason: "Invalid content or sender" };
-        }
+      if (!userMessage || !sourceMessageClient) {
+        return { status: "skipped", reason: "Invalid content or sender" };
+      }
 
-        try {
-          await processUserMessage(sourceMessageClient, userMessage);
-          return { status: "processed", sourceMessageClient };
-        } catch (error) {
-          console.error("Error processing message:", error);
-          return { status: "error", sourceMessageClient, error: error.message };
-        }
-      })
-    );
+      try {
+        await processUserMessage(sourceMessageClient, userMessage);
+        return { status: "processed", sourceMessageClient };
+      } catch (error) {
+        console.error("Error processing message:", error);
+        return { status: "error", sourceMessageClient, error: error.message };
+      }
+    }));
 
-    // Summarize the results
+    // Summarize results
     const successful = results.filter(r => r.status === "processed").length;
-    const errors = results.filter(r => r.status === "error");
-    const skipped = results.filter(r => r.status === "skipped");
+    const errors = results.filter(r => r.status === "error").length;
+    const skipped = results.filter(r => r.status === "skipped").length;
 
-    // Send a single response after all processing
     res.json({
       message: "Processing completed",
-      summary: { successful, errors: errors.length, skipped: skipped.length },
+      summary: { successful, errors, skipped },
       details: results,
     });
   } catch (error) {
@@ -209,7 +179,6 @@ app.post('/chat', async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-
 app.listen(PORT, () => {
   console.log(`SERVER [LISTEN]:: ${PORT}`);
 });
