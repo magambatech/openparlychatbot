@@ -28,7 +28,7 @@ function splitByLength(text, length) {
 
 function splitMessage(message, chunkSize = 1550) {
   const chunks = [];
-  const lines = message.split("\n");
+  const lines = message.replace(/\【.*?】/g, "").split("\n");
   let currentChunk = "";
 
   for (const line of lines) {
