@@ -101,7 +101,7 @@ async function processUserMessage(userId, userMessage, res) {
     // Retrieve the assistant's response
     const allMessages = await openai.beta.threads.messages.list(threadId);
     const assistantMessage = allMessages.data[0].content[0].text.value;
-    const messageChunks = splitMessage(assistantMessage);
+    const messageChunks = [ assistantMessage.replace(/\【.*?】/g, "") ] //splitMessage(assistantMessage);
 
     // Send all chunks concurrently
     await Promise.all(
