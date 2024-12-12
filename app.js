@@ -1,10 +1,11 @@
 const express = require("express");
 const cors = require("cors");
 const OpenAI = require("openai");
+const bodyParser = require('body-parser');
 const whapi = require("@api/whapi");
 
 const assistantIdToUse = "asst_sNgyGhewpgejveQbTsigaUGw"; // Replace with your assistant ID
-const whapiToken = 'jcTb8bNFHaWZCv2wQphc7FKpudk37q1B';
+const whapiToken = 'jcTb8bNFHaWZCv2wQphc7FKpudk37q1B'
 const openAIAPIKey = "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"
 
 const openai = new OpenAI({ apiKey: openAIAPIKey });
@@ -12,12 +13,11 @@ whapi.auth(whapiToken);
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(bodyParser.json());
 
-// Store thread IDs by user to reduce repeated thread creation
+// Use a Map for better memory management of user->thread associations
 const threadByUser = new Map();
 
-// Helper function to split very long lines into smaller parts
 function splitByLength(text, length) {
   const subChunks = [];
   for (let i = 0; i < text.length; i += length) {
@@ -26,10 +26,9 @@ function splitByLength(text, length) {
   return subChunks;
 }
 
-// Enhanced message splitter considering newlines and max length
 function splitMessage(message, chunkSize = 1550) {
   const chunks = [];
-  const lines = message.replace(/\【.*?】/g, "").split("\n");
+  const lines = message.split("\n");
   let currentChunk = "";
 
   for (const line of lines) {
@@ -41,9 +40,7 @@ function splitMessage(message, chunkSize = 1550) {
     }
 
     if (line.length > chunkSize) {
-      // Split the long line into smaller chunks
       const subChunks = splitByLength(line, chunkSize);
-      // If there's something in currentChunk, push it first
       if (currentChunk.trim()) {
         chunks.push(currentChunk.trim());
         currentChunk = "";
@@ -61,20 +58,18 @@ function splitMessage(message, chunkSize = 1550) {
   return chunks;
 }
 
-// Retrieve run status with a short delay to reduce CPU usage under heavy load
 async function retrieveRun(threadId, runId) {
   let runStatus;
   do {
     const runData = await openai.beta.threads.runs.retrieve(threadId, runId);
     runStatus = runData.status;
     if (runStatus !== "completed") {
-      // Introduce a short delay before re-checking to reduce CPU load
+      // Introduce a short delay to avoid tight polling loops
       await new Promise(resolve => setTimeout(resolve, 300));
     }
   } while (runStatus !== "completed");
 }
 
-// Process a single user message and respond accordingly
 async function processUserMessage(userId, userMessage, res) {
   // Ensure user has a thread
   if (!threadByUser.has(userId)) {
@@ -105,11 +100,10 @@ async function processUserMessage(userId, userMessage, res) {
 
     // Retrieve the assistant's response
     const allMessages = await openai.beta.threads.messages.list(threadId);
-
     const assistantMessage = allMessages.data[0].content[0].text.value;
     const messageChunks = splitMessage(assistantMessage);
 
-    // Send all chunks concurrently to improve throughput
+    // Send all chunks concurrently
     await Promise.all(
       messageChunks.map(chunk =>
         whapi.sendMessageText({
@@ -122,7 +116,7 @@ async function processUserMessage(userId, userMessage, res) {
     );
 
     if (res) {
-      res.status(200).send('Message processed');
+      res.status(200).send("Message processed");
     }
   } catch (error) {
     console.error("Error processing user message:", error);
@@ -140,7 +134,7 @@ app.post('/chat', async (req, res) => {
   }
 
   try {
-    // Use Promise.all for concurrent processing of messages
+    // Process all messages in parallel
     const results = await Promise.all(messages.map(async (message) => {
       if (message.from_me) {
         return { status: "ignored", reason: "Message is from self" };
