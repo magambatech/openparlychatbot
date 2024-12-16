@@ -12,8 +12,9 @@
     "@api/whapi": "file:.api/apis/whapi",
     "body-parser": "^1.20.3",
     "cors": "^2.8.5",
-    "dotenv": "^16.4.5",
+    "dotenv": "^16.4.7",
     "express": "^4.21.1",
-    "openai": "^4.67.3"
+    "openai": "^4.67.3",
+    "p-queue": "^8.0.1"
   }
 }
