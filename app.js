@@ -1,14 +1,17 @@
-require('dotenv').config();
 const express = require("express");
 const cors = require("cors");
 const OpenAI = require("openai");
 const bodyParser = require('body-parser');
 const whapi = require("@api/whapi");
-const PQueue = require('p-queue');
+const asyncLib = require('async');
+const dotenv = require('dotenv');
 
-const assistantIdToUse = process.env.ASSISTANT_ID; // Use environment variables
+dotenv.config();
+
+const assistantIdToUse = process.env.ASSISTANT_ID;
 const whapiToken = process.env.WHAPI_TOKEN;
 const openAIAPIKey = process.env.OPENAI_API_KEY;
+const PORT = process.env.PORT || 3000;
 
 const openai = new OpenAI({ apiKey: openAIAPIKey });
 whapi.auth(whapiToken);
@@ -17,7 +20,6 @@ const app = express();
 app.use(cors());
 app.use(bodyParser.json());
 
-// Use a Map for better memory management of user->thread associations
 const threadByUser = new Map();
 
 // Create a Map to hold queues per user
@@ -26,11 +28,21 @@ const queuesByUser = new Map();
 // Function to get or create a queue for a user
 function getUserQueue(userId) {
   if (!queuesByUser.has(userId)) {
-    queuesByUser.set(userId, new PQueue({ concurrency: 1 }));
+    const q = asyncLib.queue(async (task, callback) => {
+      try {
+        await processUserMessage(task.userId, task.userMessage, task.res);
+        callback();
+      } catch (err) {
+        console.error(`Error processing message for user ${task.userId}:`, err);
+        callback(err);
+      }
+    }, 1); // concurrency 1
+    queuesByUser.set(userId, q);
   }
   return queuesByUser.get(userId);
 }
 
+// Utility functions (splitByLength and splitMessage)
 function splitByLength(text, length) {
   const subChunks = [];
   for (let i = 0; i < text.length; i += length) {
@@ -71,6 +83,7 @@ function splitMessage(message, chunkSize = 1550) {
   return chunks;
 }
 
+// Function to retrieve run with timeout
 async function retrieveRun(threadId, runId, timeout = 30000) { // 30 seconds timeout
   let runStatus;
   const startTime = Date.now();
@@ -89,77 +102,72 @@ async function retrieveRun(threadId, runId, timeout = 30000) { // 30 seconds tim
   } while (runStatus !== "completed");
 }
 
+// Function to process user messages
 async function processUserMessage(userId, userMessage, res) {
-  const queue = getUserQueue(userId);
+  try {
+    console.log(`[${new Date().toISOString()}] Processing message from user ${userId}`);
 
-  queue.add(async () => {
-    try {
-      console.log(`[${new Date().toISOString()}] Processing message from user ${userId}`);
-
-      // Ensure user has a thread
-      if (!threadByUser.has(userId)) {
-        try {
-          const myThread = await openai.beta.threads.create();
-          threadByUser.set(userId, myThread.id);
-          console.log(`Created new thread ${myThread.id} for user ${userId}`);
-        } catch (error) {
-          console.error("Error creating thread:", error);
-          if (res) res.status(500).json({ error: "Internal server error" });
-          return;
-        }
-      }
-
-      const threadId = threadByUser.get(userId);
-
-      // Add user's message to thread
-      await openai.beta.threads.messages.create(threadId, { role: "user", content: userMessage });
-      console.log(`Added user message to thread ${threadId}`);
-
-      // Run the assistant
-      const myRun = await openai.beta.threads.runs.create(threadId, {
-        assistant_id: assistantIdToUse,
-        tools: [{ type: "file_search" }]
-      });
-      console.log(`Created run ${myRun.id} for thread ${threadId}`);
-
-      // Wait for assistant run to complete
-      await retrieveRun(threadId, myRun.id);
-      console.log(`Run ${myRun.id} completed for thread ${threadId}`);
-
-      // Retrieve the assistant's response
-      const allMessages = await openai.beta.threads.messages.list(threadId);
-      const assistantMessage = allMessages.data.find(msg => msg.role === "assistant")?.content?.[0]?.text?.value || "No response found.";
-      const messageChunks = splitMessage(assistantMessage);
-
-      // Send all chunks concurrently
-      await Promise.all(
-        messageChunks.map(chunk =>
-          whapi.sendMessageText({
-            typing_time: 1.5,
-            view_once: false,
-            body: chunk,
-            to: userId
-          }).catch(err => console.error("Send message error:", err))
-        )
-      );
-
-      console.log(`Sent response to user ${userId}`);
-
-      if (res) {
-        res.status(200).send("Message processed");
-      }
-    } catch (error) {
-      console.error("Error processing user message:", error);
-      if (res) {
-        res.status(500).json({ error: "Internal server error" });
+    // Ensure user has a thread
+    if (!threadByUser.has(userId)) {
+      try {
+        const myThread = await openai.beta.threads.create();
+        threadByUser.set(userId, myThread.id);
+        console.log(`Created new thread ${myThread.id} for user ${userId}`);
+      } catch (error) {
+        console.error("Error creating thread:", error);
+        if (res) res.status(500).json({ error: "Internal server error" });
+        return;
       }
     }
-  }).catch(err => {
-    console.error("Queue processing error:", err);
-    if (res) res.status(500).json({ error: "Internal server error" });
-  });
+
+    const threadId = threadByUser.get(userId);
+
+    // Add user's message to thread
+    await openai.beta.threads.messages.create(threadId, { role: "user", content: userMessage });
+    console.log(`Added user message to thread ${threadId}`);
+
+    // Run the assistant
+    const myRun = await openai.beta.threads.runs.create(threadId, {
+      assistant_id: assistantIdToUse,
+      tools: [{ type: "file_search" }]
+    });
+    console.log(`Created run ${myRun.id} for thread ${threadId}`);
+
+    // Wait for assistant run to complete
+    await retrieveRun(threadId, myRun.id);
+    console.log(`Run ${myRun.id} completed for thread ${threadId}`);
+
+    // Retrieve the assistant's response
+    const allMessages = await openai.beta.threads.messages.list(threadId);
+    const assistantMessage = allMessages.data.find(msg => msg.role === "assistant")?.content?.[0]?.text?.value || "No response found.";
+    const messageChunks = splitMessage(assistantMessage);
+
+    // Send all chunks concurrently
+    await Promise.all(
+      messageChunks.map(chunk =>
+        whapi.sendMessageText({
+          typing_time: 1.5,
+          view_once: false,
+          body: chunk,
+          to: userId
+        }).catch(err => console.error("Send message error:", err))
+      )
+    );
+
+    console.log(`Sent response to user ${userId}`);
+
+    if (res) {
+      res.status(200).send("Message processed");
+    }
+  } catch (error) {
+    console.error("Error processing user message:", error);
+    if (res) {
+      res.status(500).json({ error: "Internal server error" });
+    }
+  }
 }
 
+// Chat endpoint
 app.post('/chat', async (req, res) => {
   const { messages } = req.body;
 
@@ -168,46 +176,31 @@ app.post('/chat', async (req, res) => {
   }
 
   try {
-    // Process all messages in parallel
-    const results = await Promise.all(messages.map(async (message) => {
+    // Process all messages
+    messages.forEach(message => {
       if (message.from_me) {
-        return { status: "ignored", reason: "Message is from self" };
+        return;
       }
 
       const userMessage = message.text?.body;
       const sourceMessageClient = message.chat_id?.split('@')[0];
 
       if (!userMessage || !sourceMessageClient) {
-        return { status: "skipped", reason: "Invalid content or sender" };
+        return;
       }
 
-      try {
-        await processUserMessage(sourceMessageClient, userMessage, null);
-        return { status: "processed", sourceMessageClient };
-      } catch (error) {
-        console.error("Error processing message:", error);
-        return { status: "error", sourceMessageClient, error: error.message };
-      }
-    }));
-
-    // Summarize results
-    const successful = results.filter(r => r.status === "processed").length;
-    const errors = results.filter(r => r.status === "error").length;
-    const skipped = results.filter(r => r.status === "skipped").length;
-    const ignored = results.filter(r => r.status === "ignored").length;
-
-    res.json({
-      message: "Processing completed",
-      summary: { successful, errors, skipped, ignored },
-      details: results,
+      const queue = getUserQueue(sourceMessageClient);
+      queue.push({ userId: sourceMessageClient, userMessage, res });
     });
+
+    res.json({ message: "Messages are being processed." });
   } catch (error) {
     console.error("Unexpected error during message processing:", error);
     res.status(500).json({ error: "Internal server error" });
   }
 });
 
-const PORT = process.env.PORT || 3000;
+// Start server
 app.listen(PORT, () => {
   console.log(`SERVER [LISTEN]:: ${PORT}`);
 });
