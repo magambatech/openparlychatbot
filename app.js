@@ -200,7 +200,6 @@ app.post('/chat', async (req, res) => {
   }
 });
 
-// Start server
 app.listen(PORT, () => {
   console.log(`SERVER [LISTEN]:: ${PORT}`);
 });
