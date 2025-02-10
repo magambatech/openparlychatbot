@@ -262,7 +262,7 @@ async function processUserMessage(userId, userMessage) {
     placeholderMessage = await whapi.sendMessageText({
       to: userId,
       body: "", // Empty placeholder body
-      typing_time: 60, // Long typing_time to keep the indicator active
+      typing_time: 180, // Long typing_time to keep the indicator active
       view_once: false,
       no_link_preview: true,
     });
