@@ -214,23 +214,14 @@ function getUserQueue(userId) {
 
 /**
  * Processes a single user message.
- *
- * This version sends a placeholder message (with a long typing_time value)
- * so WhatsApp displays a typing indicator while the assistant processes the response.
- * Once ready, the placeholder message is edited to include the actual response.
- *
  * @param {string} userId - The unique identifier for the user.
  * @param {string} userMessage - The message sent by the user.
  */
 async function processUserMessage(userId, userMessage) {
-  let placeholderMessage; // Will hold the placeholder message to edit later
-
   try {
-    logger.info(
-      `[${new Date().toISOString()}] Processing message from user ${userId}: "${userMessage}"`
-    );
+    logger.info(`[${new Date().toISOString()}] Processing message from user ${userId}: "${userMessage}"`);
 
-    // Ensure the user has an existing thread; create one if not
+    // Ensure user has a thread
     if (!threadByUser.has(userId)) {
       try {
         const myThread = await openai.beta.threads.create();
@@ -241,104 +232,49 @@ async function processUserMessage(userId, userMessage) {
         return; // Exit to prevent further processing
       }
     }
+
     const threadId = threadByUser.get(userId);
 
-    // Add the user's message to the thread
-    await openai.beta.threads.messages.create(threadId, {
-      role: "user",
-      content: userMessage,
-    });
+    // Add user's message to thread
+    await openai.beta.threads.messages.create(threadId, { role: "user", content: userMessage });
     logger.info(`Added user message to thread ${threadId}`);
 
-    // Start the assistant run
+    // Run the assistant
     const myRun = await openai.beta.threads.runs.create(threadId, {
       assistant_id: ASSISTANT_ID,
       tools: [{ type: "file_search" }],
     });
     logger.info(`Created run ${myRun.id} for thread ${threadId}`);
 
-    // Immediately send a placeholder message to trigger the typing indicator.
-    // The high typing_time (e.g., 60 seconds) ensures WhatsApp shows the typing indicator.
-    placeholderMessage = await whapi.sendMessageText({
-      to: userId,
-      body: "", // Empty placeholder body
-      typing_time: 180, // Long typing_time to keep the indicator active
-      view_once: false,
-      no_link_preview: true,
-    });
-    logger.info(
-      `Sent placeholder message to user ${userId} with id ${placeholderMessage.id}`
-    );
-
-    // Wait for the assistant run to complete
+    // Wait for assistant run to complete
     await retrieveRun(threadId, myRun.id);
     logger.info(`Run ${myRun.id} completed for thread ${threadId}`);
 
     // Retrieve the assistant's response
     const allMessages = await openai.beta.threads.messages.list(threadId);
     const assistantMessage =
-      allMessages.data.find((msg) => msg.role === "assistant")?.content?.[0]?.text?.value ||
-      "No response found.";
+      allMessages.data.find((msg) => msg.role === "assistant")?.content?.[0]?.text?.value || "No response found.";
     const messageChunks = splitMessage(assistantMessage);
 
-    // Update the placeholder with the assistant's response.
-    // If the response spans multiple chunks, edit the placeholder with the first chunk,
-    // then send any additional chunks separately.
-    if (messageChunks.length > 0) {
-      await whapi.sendMessageText({
-        to: userId,
-        body: messageChunks[0],
-        edit: placeholderMessage.id, // Edit the placeholder message
-        view_once: false,
-        no_link_preview: true,
-        typing_time: 0, // Send immediately (no additional typing delay)
-      });
-      logger.info(`Edited placeholder message for user ${userId} with first chunk`);
+    // Send all chunks concurrently
+    await Promise.all(
+      messageChunks.map((chunk) =>
+        whapi
+          .sendMessageText({
+            typing_time: 1.5,
+            view_once: false,
+            body: chunk,
+            to: userId,
+          })
+          .catch((err) => {
+            logger.error(`Send message error to user ${userId}: ${err.message}`);
+          })
+      )
+    );
 
-      // Send additional chunks, if any, with a short typing delay.
-      for (let i = 1; i < messageChunks.length; i++) {
-        await whapi.sendMessageText({
-          to: userId,
-          body: messageChunks[i],
-          view_once: false,
-          no_link_preview: true,
-          typing_time: 1.5,
-        });
-        logger.info(`Sent additional chunk ${i} for user ${userId}`);
-      }
-    } else {
-      // If no valid assistant response is found, update the placeholder accordingly.
-      await whapi.sendMessageText({
-        to: userId,
-        body: "Sorry, I did not receive a response.",
-        edit: placeholderMessage.id,
-        view_once: false,
-        no_link_preview: true,
-        typing_time: 0,
-      });
-    }
-
-    logger.info(`Sent final response to user ${userId}`);
+    logger.info(`Sent response to user ${userId}`);
   } catch (error) {
     logger.error(`Error processing user message for user ${userId}: ${error.message}`);
-
-    // If an error occurs and a placeholder was already sent, update it with an error message.
-    if (placeholderMessage) {
-      try {
-        await whapi.sendMessageText({
-          to: userId,
-          body: "An error occurred while processing your message. Please try again later.",
-          edit: placeholderMessage.id,
-          view_once: false,
-          no_link_preview: true,
-          typing_time: 0,
-        });
-      } catch (editError) {
-        logger.error(
-          `Error editing placeholder message for user ${userId}: ${editError.message}`
-        );
-      }
-    }
   }
 }
 
