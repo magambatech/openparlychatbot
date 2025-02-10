@@ -6,7 +6,6 @@
 const express = require("express");
 const cors = require("cors");
 const OpenAI = require("openai");
-const bodyParser = require("body-parser");
 const whapi = require("@api/whapi");
 const asyncLib = require("async");
 const dotenv = require("dotenv");
@@ -18,13 +17,12 @@ const winston = require("winston");
 // Load Environment Variables
 // ---------------------
 dotenv.config();
-
-// Access environment variables
 const {
   OPENAI_API_KEY,
   WHAPI_TOKEN,
   ASSISTANT_ID,
-  PORT = 3000, // Default to 3000 if not specified
+  PORT = 3000,
+  NODE_ENV,
 } = process.env;
 
 // ---------------------
@@ -37,15 +35,10 @@ whapi.auth(WHAPI_TOKEN);
 // Initialize Express App
 // ---------------------
 const app = express();
-
-// Apply security-related HTTP headers
 app.use(helmet());
-
-// Apply CORS middleware
 app.use(cors());
-
-// Apply body-parser middleware to parse JSON requests
-app.use(bodyParser.json({ limit: "1mb" })); // Limit payload size to 1MB
+// Use built-in JSON parser (instead of body-parser)
+app.use(express.json({ limit: "1mb" }));
 
 // ---------------------
 // Initialize Logging with Winston
@@ -57,15 +50,13 @@ const logger = winston.createLogger({
     winston.format.json()
   ),
   transports: [
-    // Log errors to error.log
     new winston.transports.File({ filename: "error.log", level: "error" }),
-    // Log all logs to combined.log
     new winston.transports.File({ filename: "combined.log" }),
   ],
 });
 
-// If not in production, also log to the console
-if (process.env.NODE_ENV !== "production") {
+// Log to console when not in production
+if (NODE_ENV !== "production") {
   logger.add(
     new winston.transports.Console({
       format: winston.format.simple(),
@@ -82,21 +73,25 @@ const limiter = rateLimit({
   message:
     "Too many requests from this IP, please try again after 15 minutes.",
 });
-
 app.use(limiter);
 
 // ---------------------
 // Initialize Data Structures
 // ---------------------
-
-// Map to store user-specific threads
-const threadByUser = new Map();
-
-// Map to store user-specific queues
-const queuesByUser = new Map();
-
-// Inactivity timeout: 1 hour
+const threadByUser = new Map(); // Map to store user-specific thread IDs
+const queuesByUser = new Map(); // Map to store user-specific queues
 const USER_INACTIVITY_TIMEOUT = 60 * 60 * 1000; // 1 hour
+
+// Instead of setting a timeout per user, use a single periodic cleanup.
+setInterval(() => {
+  for (const [userId, queue] of queuesByUser.entries()) {
+    if (queue.idle()) {
+      queuesByUser.delete(userId);
+      threadByUser.delete(userId);
+      logger.info(`Cleaned up queue and thread for user ${userId} due to inactivity.`);
+    }
+  }
+}, USER_INACTIVITY_TIMEOUT);
 
 // ---------------------
 // Utility Functions
@@ -136,12 +131,11 @@ function splitMessage(message, chunkSize = 1550) {
     }
 
     if (line.length > chunkSize) {
-      const subChunks = splitByLength(line, chunkSize);
       if (currentChunk.trim()) {
         chunks.push(currentChunk.trim());
         currentChunk = "";
       }
-      chunks.push(...subChunks);
+      chunks.push(...splitByLength(line, chunkSize));
     } else {
       currentChunk += line + "\n";
     }
@@ -162,21 +156,16 @@ function splitMessage(message, chunkSize = 1550) {
  * @throws Will throw an error if the run times out.
  */
 async function retrieveRun(threadId, runId, timeout = 30000) {
-  let runStatus;
   const startTime = Date.now();
-
-  do {
+  while (true) {
     const runData = await openai.beta.threads.runs.retrieve(threadId, runId);
-    runStatus = runData.status;
-
-    if (runStatus !== "completed") {
-      if (Date.now() - startTime > timeout) {
-        throw new Error("Run timed out.");
-      }
-      // Delay to prevent tight polling
-      await new Promise((resolve) => setTimeout(resolve, 300));
+    if (runData.status === "completed") break;
+    if (Date.now() - startTime > timeout) {
+      throw new Error("Run timed out.");
     }
-  } while (runStatus !== "completed");
+    // Delay to prevent tight polling
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
 }
 
 /**
@@ -191,23 +180,12 @@ function getUserQueue(userId) {
         await processUserMessage(task.userId, task.userMessage);
         callback();
       } catch (err) {
-        logger.error(`Error processing message for user ${task.userId}: ${err.message}`);
+        logger.error(`Error processing message for user ${task.userId}: ${err.message}`, { stack: err.stack });
         callback(err);
       }
-    }, 1); // concurrency 1
-
+    }, 1); // Concurrency: 1
     queuesByUser.set(userId, queue);
     logger.info(`Created queue for user ${userId}`);
-
-    // Set a timeout to remove the queue after inactivity
-    setTimeout(() => {
-      const q = queuesByUser.get(userId);
-      if (q && q.idle()) {
-        queuesByUser.delete(userId);
-        threadByUser.delete(userId);
-        logger.info(`Cleaned up queue and thread for user ${userId} due to inactivity.`);
-      }
-    }, USER_INACTIVITY_TIMEOUT);
   }
   return queuesByUser.get(userId);
 }
@@ -219,44 +197,40 @@ function getUserQueue(userId) {
  */
 async function processUserMessage(userId, userMessage) {
   try {
-    logger.info(`[${new Date().toISOString()}] Processing message from user ${userId}: "${userMessage}"`);
+    logger.info(`Processing message from user ${userId}: "${userMessage}"`);
 
-    // Ensure user has a thread
+    // Create a thread for the user if one does not exist.
     if (!threadByUser.has(userId)) {
-      try {
-        const myThread = await openai.beta.threads.create();
-        threadByUser.set(userId, myThread.id);
-        logger.info(`Created new thread ${myThread.id} for user ${userId}`);
-      } catch (error) {
-        logger.error(`Error creating thread for user ${userId}: ${error.message}`);
-        return; // Exit to prevent further processing
-      }
+      const myThread = await openai.beta.threads.create();
+      threadByUser.set(userId, myThread.id);
+      logger.info(`Created new thread ${myThread.id} for user ${userId}`);
     }
 
     const threadId = threadByUser.get(userId);
 
-    // Add user's message to thread
+    // Add the user's message to the thread.
     await openai.beta.threads.messages.create(threadId, { role: "user", content: userMessage });
     logger.info(`Added user message to thread ${threadId}`);
 
-    // Run the assistant
+    // Create and run the assistant.
     const myRun = await openai.beta.threads.runs.create(threadId, {
       assistant_id: ASSISTANT_ID,
       tools: [{ type: "file_search" }],
     });
     logger.info(`Created run ${myRun.id} for thread ${threadId}`);
 
-    // Wait for assistant run to complete
+    // Wait for the assistant run to complete.
     await retrieveRun(threadId, myRun.id);
     logger.info(`Run ${myRun.id} completed for thread ${threadId}`);
 
-    // Retrieve the assistant's response
+    // Retrieve the assistant's response.
     const allMessages = await openai.beta.threads.messages.list(threadId);
     const assistantMessage =
-      allMessages.data.find((msg) => msg.role === "assistant")?.content?.[0]?.text?.value || "No response found.";
+      allMessages.data.find((msg) => msg.role === "assistant")?.content?.[0]?.text?.value ||
+      "No response found.";
     const messageChunks = splitMessage(assistantMessage);
 
-    // Send all chunks concurrently
+    // Send all message chunks concurrently.
     await Promise.all(
       messageChunks.map((chunk) =>
         whapi
@@ -267,14 +241,14 @@ async function processUserMessage(userId, userMessage) {
             to: userId,
           })
           .catch((err) => {
-            logger.error(`Send message error to user ${userId}: ${err.message}`);
+            logger.error(`Send message error to user ${userId}: ${err.message}`, { stack: err.stack });
           })
       )
     );
 
     logger.info(`Sent response to user ${userId}`);
   } catch (error) {
-    logger.error(`Error processing user message for user ${userId}: ${error.message}`);
+    logger.error(`Error processing user message for user ${userId}: ${error.message}`, { stack: error.stack });
   }
 }
 
@@ -285,7 +259,7 @@ async function processUserMessage(userId, userMessage) {
 /**
  * POST /chat
  * Receives an array of messages and processes them.
- * 
+ *
  * Expected JSON Body:
  * {
  *   "messages": [
@@ -301,12 +275,12 @@ async function processUserMessage(userId, userMessage) {
 app.post("/chat", async (req, res) => {
   const { messages } = req.body;
 
-  // Validate request body
+  // Validate request body.
   if (!Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({ error: "Invalid request: Messages must be a non-empty array" });
   }
 
-  // Further validation for each message
+  // Validate each message.
   for (const message of messages) {
     if (
       typeof message.from_me !== "boolean" ||
@@ -319,7 +293,7 @@ app.post("/chat", async (req, res) => {
   }
 
   try {
-    // Process all messages
+    // Process all messages concurrently.
     const results = await Promise.all(
       messages.map(async (message) => {
         if (message.from_me) {
@@ -338,25 +312,27 @@ app.post("/chat", async (req, res) => {
           queue.push({ userId: sourceMessageClient, userMessage });
           return { status: "queued", sourceMessageClient };
         } catch (error) {
-          logger.error(`Error enqueuing message for user ${sourceMessageClient}: ${error.message}`);
+          logger.error(`Error enqueuing message for user ${sourceMessageClient}: ${error.message}`, { stack: error.stack });
           return { status: "error", sourceMessageClient, error: error.message };
         }
       })
     );
 
-    // Summarize results
-    const successful = results.filter((r) => r.status === "queued").length;
-    const errors = results.filter((r) => r.status === "error").length;
-    const skipped = results.filter((r) => r.status === "skipped").length;
-    const ignored = results.filter((r) => r.status === "ignored").length;
+    // Summarize processing results.
+    const summary = {
+      successful: results.filter((r) => r.status === "queued").length,
+      errors: results.filter((r) => r.status === "error").length,
+      skipped: results.filter((r) => r.status === "skipped").length,
+      ignored: results.filter((r) => r.status === "ignored").length,
+    };
 
     res.json({
       message: "Processing enqueued",
-      summary: { successful, errors, skipped, ignored },
+      summary,
       details: results,
     });
   } catch (error) {
-    logger.error(`Unexpected error during message processing: ${error.message}`);
+    logger.error(`Unexpected error during message processing: ${error.message}`, { stack: error.stack });
     res.status(500).json({ error: "Internal server error" });
   }
 });
