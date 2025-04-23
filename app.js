@@ -114,12 +114,12 @@ const firebaseQueue = asyncLib.queue(async (task, cb) => {
         .collection("messages").doc(recordId);
       await docRef.set({ inbound: { text, timestamp } }, { merge: true });
     } else {
-      // Realtime: push to outbound list
-      await realtimeDb.ref(`logs/${phone}/${recordId}/outbound`).push({ text, timestamp });
-      // Firestore: append to outbound array
+      // Realtime: set outbound node (overwrite or initial)
+      await realtimeDb.ref(`logs/${phone}/${recordId}/outbound`).set({ text, timestamp });
+      // Firestore: set outbound field
       const docRef = firestoreDb.collection("logs").doc(phone)
         .collection("messages").doc(recordId);
-      await docRef.set({ outbound: admin.firestore.FieldValue.arrayUnion({ text, timestamp }) }, { merge: true });
+      await docRef.set({ outbound: { text, timestamp } }, { merge: true });
     }
   } catch (err) {
     logger.error(`Firebase logging error for ${phone}/${recordId}:`, err);
@@ -232,10 +232,14 @@ async function processUserMessage(userId, userMessage) {
   // Retrieve assistant response
   const allMsgs = await openai.beta.threads.messages.list(threadId);
   const assistantMessage = allMsgs.data.find(m => m.role === "assistant")?.content?.[0]?.text?.value || "No response.";
-  const messageChunks = splitMessage(assistantMessage);
+  // Combine all chunks into full response
+  const fullResponse = assistantMessage;
 
-  // Log each outgoing chunk
-  messageChunks.forEach(chunk => logMessage(userId, recordId, "outgoing", chunk));
+  // Log outbound once as full message
+  logMessage(userId, recordId, "outgoing", fullResponse);
+
+  // Split for sending but not for logging
+  const messageChunks = splitMessage(fullResponse);
 
   // Send responses via WhatsApp API
   await Promise.all(
