@@ -32,7 +32,7 @@ const {
 const serviceAccount = require("./creds.json");
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount),
-  databaseURL: "https://hanzichat-backendst1.firebasedatabase.app"
+  databaseURL: "https://hanzichat-backend-default-rtdb.europe-west1.firebasedatabase.app"
 });
 const realtimeDb = admin.database();
 const firestoreDb = admin.firestore();
