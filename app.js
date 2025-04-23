@@ -13,6 +13,7 @@ const rateLimit = require("express-rate-limit");
 const helmet = require("helmet");
 const winston = require("winston");
 const admin = require("firebase-admin");
+const { v4: uuidv4 } = require("uuid");
 
 // ---------------------
 // Load Environment Variables
@@ -98,44 +99,43 @@ setInterval(() => {
 }, USER_INACTIVITY_TIMEOUT);
 
 // ---------------------
-// Firebase write-throttling queue
+// Firebase write-throttling queue for grouped logs
 // ---------------------
 const firebaseQueue = asyncLib.queue(async (task, cb) => {
-  const { phone, direction, text } = task;
+  const { phone, recordId, direction, text } = task;
   const timestamp = Date.now();
 
-  // Realtime Database write
   try {
-    await realtimeDb.ref(`logs/${phone}`).push({ direction, text, timestamp });
+    if (direction === "incoming") {
+      // Realtime: set inbound node
+      await realtimeDb.ref(`logs/${phone}/${recordId}/inbound`).set({ text, timestamp });
+      // Firestore: create or merge doc with inbound
+      const docRef = firestoreDb.collection("logs").doc(phone)
+        .collection("messages").doc(recordId);
+      await docRef.set({ inbound: { text, timestamp } }, { merge: true });
+    } else {
+      // Realtime: push to outbound list
+      await realtimeDb.ref(`logs/${phone}/${recordId}/outbound`).push({ text, timestamp });
+      // Firestore: append to outbound array
+      const docRef = firestoreDb.collection("logs").doc(phone)
+        .collection("messages").doc(recordId);
+      await docRef.set({ outbound: admin.firestore.FieldValue.arrayUnion({ text, timestamp }) }, { merge: true });
+    }
   } catch (err) {
-    logger.error("RTDB log error:", err);
+    logger.error(`Firebase logging error for ${phone}/${recordId}:`, err);
   }
-
-  // Firestore batch write
-  try {
-    const batch = firestoreDb.batch();
-    const docRef = firestoreDb
-      .collection("logs")
-      .doc(phone)
-      .collection("messages")
-      .doc();
-    batch.set(docRef, { direction, text, timestamp });
-    await batch.commit();
-  } catch (err) {
-    logger.error("Firestore log error:", err);
-  }
-
   cb();
-}, 5); // concurrency of 5
+}, 5);
 
 /**
- * Enqueue a message log task
+ * Enqueue a grouped message log task
  * @param {string} phone - source phone number
+ * @param {string} recordId - unique record key timestamp-uuid
  * @param {"incoming"|"outgoing"} direction
  * @param {string} text - message content
  */
-function logMessage(phone, direction, text) {
-  firebaseQueue.push({ phone, direction, text });
+function logMessage(phone, recordId, direction, text) {
+  firebaseQueue.push({ phone, recordId, direction, text });
 }
 
 // ---------------------
@@ -161,7 +161,6 @@ function splitMessage(message, chunkSize = 1550) {
         currentChunk = "";
       }
     }
-
     if (line.length > chunkSize) {
       if (currentChunk.trim()) {
         chunks.push(currentChunk.trim());
@@ -172,35 +171,29 @@ function splitMessage(message, chunkSize = 1550) {
       currentChunk += line + "\n";
     }
   }
-
-  if (currentChunk.trim()) {
-    chunks.push(currentChunk.trim());
-  }
-
+  if (currentChunk.trim()) chunks.push(currentChunk.trim());
   return chunks;
 }
 
 async function retrieveRun(threadId, runId, timeout = 30000) {
-  const startTime = Date.now();
+  const start = Date.now();
   while (true) {
     const runData = await openai.beta.threads.runs.retrieve(threadId, runId);
     if (runData.status === "completed") break;
-    if (Date.now() - startTime > timeout) {
-      throw new Error("Run timed out.");
-    }
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    if (Date.now() - start > timeout) throw new Error("Run timed out.");
+    await new Promise(r => setTimeout(r, 300));
   }
 }
 
 function getUserQueue(userId) {
   if (!queuesByUser.has(userId)) {
-    const queue = asyncLib.queue(async (task, callback) => {
+    const queue = asyncLib.queue(async (task, cb) => {
       try {
         await processUserMessage(task.userId, task.userMessage);
-        callback();
+        cb();
       } catch (err) {
         logger.error(`Error processing message for user ${task.userId}: ${err.message}`, { stack: err.stack });
-        callback(err);
+        cb(err);
       }
     }, 1);
     queuesByUser.set(userId, queue);
@@ -214,42 +207,41 @@ function getUserQueue(userId) {
 // ---------------------
 async function processUserMessage(userId, userMessage) {
   logger.info(`Processing message from user ${userId}: "${userMessage}"`);
-  logMessage(userId, "incoming", userMessage);
 
-  // Create thread if none exists
+  // Generate a stable record key per conversation
+  const recordId = `${Date.now()}-${uuidv4()}`;
+
+  // Log incoming
+  logMessage(userId, recordId, "incoming", userMessage);
+
+  // Thread creation or retrieval
   if (!threadByUser.has(userId)) {
-    const myThread = await openai.beta.threads.create();
-    threadByUser.set(userId, myThread.id);
-    logger.info(`Created new thread ${myThread.id} for user ${userId}`);
+    const thread = await openai.beta.threads.create();
+    threadByUser.set(userId, thread.id);
+    logger.info(`Created new thread ${thread.id} for user ${userId}`);
   }
-
   const threadId = threadByUser.get(userId);
+
+  // Send user message to thread
   await openai.beta.threads.messages.create(threadId, { role: "user", content: userMessage });
-  logger.info(`Added user message to thread ${threadId}`);
 
-  const myRun = await openai.beta.threads.runs.create(threadId, {
-    assistant_id: ASSISTANT_ID,
-    tools: [{ type: "file_search" }],
-  });
-  logger.info(`Created run ${myRun.id} for thread ${threadId}`);
+  // Create and run assistant
+  const run = await openai.beta.threads.runs.create(threadId, { assistant_id: ASSISTANT_ID, tools: [{ type: "file_search" }] });
+  await retrieveRun(threadId, run.id);
 
-  await retrieveRun(threadId, myRun.id);
-  logger.info(`Run ${myRun.id} completed for thread ${threadId}`);
-
-  const allMessages = await openai.beta.threads.messages.list(threadId);
-  const assistantMessage = allMessages.data.find((msg) => msg.role === "assistant")?.content?.[0]?.text?.value ||
-    "No response found.";
+  // Retrieve assistant response
+  const allMsgs = await openai.beta.threads.messages.list(threadId);
+  const assistantMessage = allMsgs.data.find(m => m.role === "assistant")?.content?.[0]?.text?.value || "No response.";
   const messageChunks = splitMessage(assistantMessage);
 
-  messageChunks.forEach(chunk => logMessage(userId, "outgoing", chunk));
+  // Log each outgoing chunk
+  messageChunks.forEach(chunk => logMessage(userId, recordId, "outgoing", chunk));
 
+  // Send responses via WhatsApp API
   await Promise.all(
-    messageChunks.map((chunk) =>
-      whapi
-        .sendMessageText({ typing_time: 1.5, view_once: false, body: chunk, to: userId })
-        .catch((err) => {
-          logger.error(`Send message error to user ${userId}: ${err.message}`, { stack: err.stack });
-        })
+    messageChunks.map(chunk =>
+      whapi.sendMessageText({ typing_time: 1.5, view_once: false, body: chunk, to: userId })
+        .catch(err => logger.error(`Send error to ${userId}: ${err.message}`, { stack: err.stack }))
     )
   );
 
@@ -261,62 +253,26 @@ async function processUserMessage(userId, userMessage) {
 // ---------------------
 app.post("/chat", async (req, res) => {
   const { messages } = req.body;
-  if (!Array.isArray(messages) || messages.length === 0) {
-    return res.status(400).json({ error: "Invalid request: Messages must be a non-empty array" });
-  }
-
-  for (const message of messages) {
-    if (
-      typeof message.from_me !== "boolean" ||
-      typeof message.text !== "object" ||
-      typeof message.text.body !== "string" ||
-      typeof message.chat_id !== "string"
-    ) {
-      return res.status(400).json({ error: "Invalid message format." });
-    }
-  }
+  if (!Array.isArray(messages) || !messages.length) return res.status(400).json({ error: "Invalid request" });
 
   try {
-    const results = await Promise.all(
-      messages.map(async (message) => {
-        if (message.from_me) {
-          return { status: "ignored", reason: "Message is from self" };
-        }
-        const userMessage = message.text.body;
-        const sourceMessageClient = message.chat_id.split("@")[0];
+    const results = await Promise.all(messages.map(async msg => {
+      if (msg.from_me) return { status: "ignored" };
+      const text = msg.text?.body;
+      const user = msg.chat_id.split("@")[0];
+      if (!text || !user) return { status: "skipped" };
+      getUserQueue(user).push({ userId: user, userMessage: text });
+      return { status: "queued", user };
+    }));
 
-        if (!userMessage || !sourceMessageClient) {
-          return { status: "skipped", reason: "Invalid content or sender" };
-        }
-
-        try {
-          const queue = getUserQueue(sourceMessageClient);
-          queue.push({ userId: sourceMessageClient, userMessage });
-          return { status: "queued", sourceMessageClient };
-        } catch (error) {
-          logger.error(`Error enqueuing message for user ${sourceMessageClient}: ${error.message}`, { stack: error.stack });
-          return { status: "error", sourceMessageClient, error: error.message };
-        }
-      })
-    );
-
-    const summary = {
-      successful: results.filter((r) => r.status === "queued").length,
-      errors: results.filter((r) => r.status === "error").length,
-      skipped: results.filter((r) => r.status === "skipped").length,
-      ignored: results.filter((r) => r.status === "ignored").length,
-    };
-
-    res.json({ message: "Processing enqueued", summary, details: results });
-  } catch (error) {
-    logger.error(`Unexpected error during message processing: ${error.message}`, { stack: error.stack });
-    res.status(500).json({ error: "Internal server error" });
+    res.json({ summary: { queued: results.filter(r => r.status==="queued").length }, details: results });
+  } catch (err) {
+    logger.error(`POST /chat error: ${err.message}`, { stack: err.stack });
+    res.status(500).json({ error: "Internal error" });
   }
 });
 
 // ---------------------
 // Start the Server
 // ---------------------
-app.listen(PORT, () => {
-  logger.info(`SERVER [LISTEN]:: ${PORT}`);
-});
+app.listen(PORT, () => logger.info(`Server listening on port ${PORT}`));
