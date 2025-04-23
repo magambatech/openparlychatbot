@@ -16,7 +16,7 @@ const admin = require("firebase-admin");
 const { v4: uuidv4 } = require("uuid");
 
 // ---------------------
-// Load Environment Variables
+// Load Environment Variables and Service Account
 // ---------------------
 dotenv.config();
 const {
@@ -26,11 +26,11 @@ const {
   PORT = 3000,
   NODE_ENV,
 } = process.env;
+const serviceAccount = require("./creds.json");
 
 // ---------------------
 // Initialize Firebase Admin SDK
 // ---------------------
-const serviceAccount = require("./creds.json");
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount),
   databaseURL: "https://hanzichat-backend-default-rtdb.europe-west1.firebasedatabase.app"
@@ -73,67 +73,56 @@ if (NODE_ENV !== "production") {
 // ---------------------
 // Apply Rate Limiting
 // ---------------------
-const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
+app.use(rateLimit({
+  windowMs: 15 * 60 * 1000,
   max: 100,
-  message: "Too many requests from this IP, please try again after 15 minutes.",
-});
-app.use(limiter);
+  message: "Too many requests, please try again later.",
+}));
 
 // ---------------------
-// Initialize Data Structures
+// In-memory Structures
 // ---------------------
 const threadByUser = new Map();
 const queuesByUser = new Map();
 const USER_INACTIVITY_TIMEOUT = 60 * 60 * 1000; // 1 hour
 
-// Periodic cleanup of idle user queues
+// Cleanup idle queues
 setInterval(() => {
-  for (const [userId, queue] of queuesByUser.entries()) {
+  queuesByUser.forEach((queue, userId) => {
     if (queue.idle()) {
       queuesByUser.delete(userId);
       threadByUser.delete(userId);
-      logger.info(`Cleaned up queue and thread for user ${userId} due to inactivity.`);
+      logger.info(`Cleaned up resources for user ${userId}`);
     }
-  }
+  });
 }, USER_INACTIVITY_TIMEOUT);
 
 // ---------------------
-// Firebase write-throttling queue for grouped logs
+// Throttled Firebase Logging Queue
 // ---------------------
 const firebaseQueue = asyncLib.queue(async (task, cb) => {
   const { phone, recordId, direction, text } = task;
   const timestamp = Date.now();
-
   try {
     if (direction === "incoming") {
-      // Realtime: set inbound node
       await realtimeDb.ref(`logs/${phone}/${recordId}/inbound`).set({ text, timestamp });
-      // Firestore: create or merge doc with inbound
-      const docRef = firestoreDb.collection("logs").doc(phone)
-        .collection("messages").doc(recordId);
-      await docRef.set({ inbound: { text, timestamp } }, { merge: true });
+      await firestoreDb
+        .collection("logs").doc(phone)
+        .collection("messages").doc(recordId)
+        .set({ inbound: { text, timestamp } }, { merge: true });
     } else {
-      // Realtime: set outbound node (overwrite or initial)
       await realtimeDb.ref(`logs/${phone}/${recordId}/outbound`).set({ text, timestamp });
-      // Firestore: set outbound field
-      const docRef = firestoreDb.collection("logs").doc(phone)
-        .collection("messages").doc(recordId);
-      await docRef.set({ outbound: { text, timestamp } }, { merge: true });
+      await firestoreDb
+        .collection("logs").doc(phone)
+        .collection("messages").doc(recordId)
+        .set({ outbound: { text, timestamp } }, { merge: true });
     }
   } catch (err) {
-    logger.error(`Firebase logging error for ${phone}/${recordId}:`, err);
+    logger.error(`Firebase logging error [${phone}/${recordId}]:`, err);
   }
   cb();
 }, 5);
 
-/**
- * Enqueue a grouped message log task
- * @param {string} phone - source phone number
- * @param {string} recordId - unique record key timestamp-uuid
- * @param {"incoming"|"outgoing"} direction
- * @param {string} text - message content
- */
 function logMessage(phone, recordId, direction, text) {
   firebaseQueue.push({ phone, recordId, direction, text });
 }
@@ -141,37 +130,22 @@ function logMessage(phone, recordId, direction, text) {
 // ---------------------
 // Utility Functions
 // ---------------------
-function splitByLength(text, length) {
-  const subChunks = [];
-  for (let i = 0; i < text.length; i += length) {
-    subChunks.push(text.substring(i, i + length));
-  }
-  return subChunks;
+function splitByLength(text, len) {
+  const parts = [];
+  for (let i = 0; i < text.length; i += len) parts.push(text.slice(i, i + len));
+  return parts;
 }
 
-function splitMessage(message, chunkSize = 1550) {
+function splitMessage(msg, max = 1550) {
+  const lines = msg.replace(/\【.*?\】/g, "").split("\n");
   const chunks = [];
-  const lines = message.replace(/\【.*?\】/g, "").split("\n");
-  let currentChunk = "";
-
+  let cur = "";
   for (const line of lines) {
-    if (currentChunk.length + line.length > chunkSize) {
-      if (currentChunk.trim()) {
-        chunks.push(currentChunk.trim());
-        currentChunk = "";
-      }
-    }
-    if (line.length > chunkSize) {
-      if (currentChunk.trim()) {
-        chunks.push(currentChunk.trim());
-        currentChunk = "";
-      }
-      chunks.push(...splitByLength(line, chunkSize));
-    } else {
-      currentChunk += line + "\n";
-    }
+    if (cur.length + line.length > max) { chunks.push(cur.trim()); cur = ""; }
+    if (line.length > max) { chunks.push(...splitByLength(line, max)); }
+    else cur += line + "\n";
   }
-  if (currentChunk.trim()) chunks.push(currentChunk.trim());
+  if (cur.trim()) chunks.push(cur.trim());
   return chunks;
 }
 
@@ -179,77 +153,54 @@ async function retrieveRun(threadId, runId, timeout = 30000) {
   const start = Date.now();
   while (true) {
     const runData = await openai.beta.threads.runs.retrieve(threadId, runId);
-    if (runData.status === "completed") break;
-    if (Date.now() - start > timeout) throw new Error("Run timed out.");
+    if (runData.status === "completed") return;
+    if (Date.now() - start > timeout) throw new Error("Run timed out");
     await new Promise(r => setTimeout(r, 300));
   }
 }
 
 function getUserQueue(userId) {
   if (!queuesByUser.has(userId)) {
-    const queue = asyncLib.queue(async (task, cb) => {
-      try {
-        await processUserMessage(task.userId, task.userMessage);
-        cb();
-      } catch (err) {
-        logger.error(`Error processing message for user ${task.userId}: ${err.message}`, { stack: err.stack });
-        cb(err);
-      }
+    const q = asyncLib.queue(async (task, cb) => {
+      try { await processUserMessage(task.userId, task.userMessage); cb(); }
+      catch (e) { logger.error(e); cb(e); }
     }, 1);
-    queuesByUser.set(userId, queue);
-    logger.info(`Created queue for user ${userId}`);
+    queuesByUser.set(userId, q);
   }
   return queuesByUser.get(userId);
 }
 
 // ---------------------
-// Process a single user message
+// Core Processing
 // ---------------------
 async function processUserMessage(userId, userMessage) {
-  logger.info(`Processing message from user ${userId}: "${userMessage}"`);
-
-  // Generate a stable record key per conversation
+  logger.info(`Processing from ${userId}: ${userMessage}`);
   const recordId = `${Date.now()}-${uuidv4()}`;
-
-  // Log incoming
   logMessage(userId, recordId, "incoming", userMessage);
 
-  // Thread creation or retrieval
   if (!threadByUser.has(userId)) {
-    const thread = await openai.beta.threads.create();
-    threadByUser.set(userId, thread.id);
-    logger.info(`Created new thread ${thread.id} for user ${userId}`);
+    const th = await openai.beta.threads.create();
+    threadByUser.set(userId, th.id);
+    logger.info(`New thread ${th.id} for ${userId}`);
   }
-  const threadId = threadByUser.get(userId);
+  const tid = threadByUser.get(userId);
 
-  // Send user message to thread
-  await openai.beta.threads.messages.create(threadId, { role: "user", content: userMessage });
+  await openai.beta.threads.messages.create(tid, { role: "user", content: userMessage });
+  const run = await openai.beta.threads.runs.create(tid, { assistant_id: ASSISTANT_ID, tools: [{ type: "file_search" }] });
+  await retrieveRun(tid, run.id);
 
-  // Create and run assistant
-  const run = await openai.beta.threads.runs.create(threadId, { assistant_id: ASSISTANT_ID, tools: [{ type: "file_search" }] });
-  await retrieveRun(threadId, run.id);
+  const msgs = await openai.beta.threads.messages.list(tid);
+  const assistantText = msgs.data.find(m => m.role === "assistant")?.content?.[0]?.text?.value || "";
 
-  // Retrieve assistant response
-  const allMsgs = await openai.beta.threads.messages.list(threadId);
-  const assistantMessage = allMsgs.data.find(m => m.role === "assistant")?.content?.[0]?.text?.value || "No response.";
-  // Combine all chunks into full response
-  const fullResponse = assistantMessage;
+  logMessage(userId, recordId, "outgoing", assistantText);
 
-  // Log outbound once as full message
-  logMessage(userId, recordId, "outgoing", fullResponse);
+  const chunks = splitMessage(assistantText);
+  await Promise.all(chunks.map(chunk =>
+    whapi.sendMessageText({ typing_time: 1.5, view_once: false, body: chunk, to: userId })
+      .catch(err => logger.error(`Send error to ${userId}:`, err))
+  ));
 
-  // Split for sending but not for logging
-  const messageChunks = splitMessage(fullResponse);
-
-  // Send responses via WhatsApp API
-  await Promise.all(
-    messageChunks.map(chunk =>
-      whapi.sendMessageText({ typing_time: 1.5, view_once: false, body: chunk, to: userId })
-        .catch(err => logger.error(`Send error to ${userId}: ${err.message}`, { stack: err.stack }))
-    )
-  );
-
-  logger.info(`Sent response to user ${userId}`);
+  logger.info(`Response sent to ${userId}`);
 }
 
 // ---------------------
@@ -257,26 +208,54 @@ async function processUserMessage(userId, userMessage) {
 // ---------------------
 app.post("/chat", async (req, res) => {
   const { messages } = req.body;
-  if (!Array.isArray(messages) || !messages.length) return res.status(400).json({ error: "Invalid request" });
-
+  if (!Array.isArray(messages) || !messages.length) return res.status(400).json({ error: "Invalid payload" });
   try {
-    const results = await Promise.all(messages.map(async msg => {
-      if (msg.from_me) return { status: "ignored" };
-      const text = msg.text?.body;
-      const user = msg.chat_id.split("@")[0];
-      if (!text || !user) return { status: "skipped" };
-      getUserQueue(user).push({ userId: user, userMessage: text });
+    const results = await Promise.all(messages.map(m => {
+      if (m.from_me) return { status: "ignored" };
+      const txt = m.text?.body; const user = m.chat_id.split("@")[0];
+      if (!txt || !user) return { status: "skipped" };
+      getUserQueue(user).push({ userId: user, userMessage: txt });
       return { status: "queued", user };
     }));
-
-    res.json({ summary: { queued: results.filter(r => r.status==="queued").length }, details: results });
+    res.json({ summary: { queued: results.filter(r => r.status === "queued").length }, details: results });
   } catch (err) {
-    logger.error(`POST /chat error: ${err.message}`, { stack: err.stack });
+    logger.error("/chat error:", err);
     res.status(500).json({ error: "Internal error" });
   }
 });
 
+// Retrieve all message logs
+app.get("/messages", async (req, res) => {
+  try {
+    const snapshot = await realtimeDb.ref("logs").once("value");
+    const logs = snapshot.val() || {};
+    res.json({ logs });
+  } catch (err) {
+    logger.error("GET /messages error:", err);
+    res.status(500).json({ error: "Failed to retrieve messages" });
+  }
+});
+
+// Retrieve logs for a specific phone
+app.get("/search", async (req, res) => {
+  const { phone } = req.query;
+  if (!phone) {
+    return res.status(400).json({ error: 'Query parameter "phone" is required' });
+  }
+  try {
+    const snapshot = await realtimeDb.ref(`logs/${phone}`).once("value");
+    const logs = snapshot.val();
+    if (!logs) {
+      return res.status(404).json({ error: `No logs found for phone ${phone}` });
+    }
+    res.json({ phone, logs });
+  } catch (err) {
+    logger.error(`GET /search error for ${phone}:`, err);
+    res.status(500).json({ error: "Failed to retrieve message logs" });
+  }
+});
+
 // ---------------------
-// Start the Server
+// Start Server
 // ---------------------
 app.listen(PORT, () => logger.info(`Server listening on port ${PORT}`));
