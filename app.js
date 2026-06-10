@@ -163,7 +163,11 @@ function getUserQueue(userId) {
   if (!queuesByUser.has(userId)) {
     const q = asyncLib.queue(async (task, cb) => {
       try { await processUserMessage(task.userId, task.userMessage); cb(); }
-      catch (e) { logger.error(e); cb(e); }
+      catch (e) {
+  console.error("FULL ERROR:", e);
+  logger.error(e.stack || e.message || JSON.stringify(e));
+  cb(e);
+}
     }, 1);
     queuesByUser.set(userId, q);
   }
