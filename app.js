@@ -153,6 +153,8 @@ async function retrieveRun(threadId, runId, timeout = 30000) {
   const start = Date.now();
   while (true) {
     const runData = await openai.beta.threads.runs.retrieve(threadId, runId);
+    console.log("RUN STATUS:", runData.status);
+console.log(runData);
     if (runData.status === "completed") return;
     if (Date.now() - start > timeout) throw new Error("Run timed out");
     await new Promise(r => setTimeout(r, 300));
