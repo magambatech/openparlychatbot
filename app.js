@@ -5,7 +5,6 @@
 // ---------------------
 const express = require("express");
 const cors = require("cors");
-const OpenAI = require("openai");
 const whapi = require("@api/whapi");
 const asyncLib = require("async");
 const dotenv = require("dotenv");
@@ -21,12 +20,31 @@ const { v4: uuidv4 } = require("uuid");
 dotenv.config();
 const {
   OPENAI_API_KEY,
+  OPENAI_MODEL,
+  OPENAI_PROMPT_ID,
+  OPENAI_INSTRUCTIONS = "You are a helpful assistant that answers questions about Parliament. Use the supplied knowledge base when it is relevant. If the answer is not in the knowledge base, say that you do not know rather than inventing an answer.",
+  OPENAI_VECTOR_STORE_IDS = "",
+  OPENAI_BASE_URL = "https://api.openai.com/v1",
   WHAPI_TOKEN,
-  ASSISTANT_ID,
   PORT = 3000,
   NODE_ENV,
 } = process.env;
 const serviceAccount = require("./creds.json");
+
+const vectorStoreIds = OPENAI_VECTOR_STORE_IDS
+  .split(",")
+  .map(id => id.trim())
+  .filter(Boolean);
+
+if (!OPENAI_API_KEY) {
+  throw new Error("OPENAI_API_KEY is required");
+}
+if (!OPENAI_PROMPT_ID && !OPENAI_MODEL) {
+  throw new Error("Set OPENAI_PROMPT_ID or OPENAI_MODEL");
+}
+if (!OPENAI_PROMPT_ID && vectorStoreIds.length === 0) {
+  throw new Error("OPENAI_VECTOR_STORE_IDS is required when OPENAI_PROMPT_ID is not set");
+}
 
 // ---------------------
 // Initialize Firebase Admin SDK
@@ -39,9 +57,8 @@ const realtimeDb = admin.database();
 const firestoreDb = admin.firestore();
 
 // ---------------------
-// Initialize OpenAI and WHAPI
+// Initialize WHAPI
 // ---------------------
-const openai = new OpenAI({ apiKey: OPENAI_API_KEY });
 whapi.auth(WHAPI_TOKEN);
 
 // ---------------------
@@ -82,7 +99,7 @@ app.use(rateLimit({
 // ---------------------
 // In-memory Structures
 // ---------------------
-const threadByUser = new Map();
+const conversationByUser = new Map();
 const queuesByUser = new Map();
 const USER_INACTIVITY_TIMEOUT = 60 * 60 * 1000; // 1 hour
 
@@ -91,7 +108,7 @@ setInterval(() => {
   queuesByUser.forEach((queue, userId) => {
     if (queue.idle()) {
       queuesByUser.delete(userId);
-      threadByUser.delete(userId);
+      conversationByUser.delete(userId);
       logger.info(`Cleaned up resources for user ${userId}`);
     }
   });
@@ -149,16 +166,71 @@ function splitMessage(msg, max = 1550) {
   return chunks;
 }
 
-async function retrieveRun(threadId, runId, timeout = 30000) {
-  const start = Date.now();
-  while (true) {
-    const runData = await openai.beta.threads.runs.retrieve(threadId, runId);
-    console.log("RUN STATUS:", runData.status);
-console.log(runData);
-    if (runData.status === "completed") return;
-    if (Date.now() - start > timeout) throw new Error("Run timed out");
-    await new Promise(r => setTimeout(r, 300));
+async function openaiRequest(path, body) {
+  const response = await fetch(`${OPENAI_BASE_URL}${path}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${OPENAI_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(60_000),
+  });
+
+  const raw = await response.text();
+  let payload;
+  try {
+    payload = raw ? JSON.parse(raw) : {};
+  } catch {
+    payload = { raw };
   }
+
+  if (!response.ok) {
+    const message = payload?.error?.message || payload?.raw || `HTTP ${response.status}`;
+    throw new Error(`OpenAI request failed (${response.status}): ${message}`);
+  }
+
+  return payload;
+}
+
+async function getOrCreateConversationId(userId) {
+  if (conversationByUser.has(userId)) {
+    return conversationByUser.get(userId);
+  }
+
+  const conversationPromise = (async () => {
+    const ref = realtimeDb.ref(`openaiConversations/${userId}`);
+    const snapshot = await ref.once("value");
+    const stored = snapshot.val();
+    if (stored?.conversationId) return stored.conversationId;
+
+    const conversation = await openaiRequest("/conversations", {});
+    if (!conversation.id) throw new Error("OpenAI did not return a conversation ID");
+
+    await ref.set({ conversationId: conversation.id, updatedAt: Date.now() });
+    logger.info(`New conversation ${conversation.id} for ${userId}`);
+    return conversation.id;
+  })().catch(err => {
+    conversationByUser.delete(userId);
+    throw err;
+  });
+
+  conversationByUser.set(userId, conversationPromise);
+  return conversationPromise;
+}
+
+function extractResponseText(response) {
+  if (typeof response.output_text === "string" && response.output_text.trim()) {
+    return response.output_text.trim();
+  }
+
+  return (response.output || [])
+    .filter(item => item.type === "message" && item.role === "assistant")
+    .flatMap(item => item.content || [])
+    .filter(content => content.type === "output_text" && typeof content.text === "string")
+    .map(content => content.text)
+    .join("\n")
+    .trim();
 }
 
 function getUserQueue(userId) {
@@ -184,27 +256,33 @@ async function processUserMessage(userId, userMessage) {
   const recordId = `${Date.now()}-${uuidv4()}`;
   logMessage(userId, recordId, "incoming", userMessage);
 
-  if (!threadByUser.has(userId)) {
-    const th = await openai.beta.threads.create();
-    threadByUser.set(userId, th.id);
-    logger.info(`New thread ${th.id} for ${userId}`);
+  const conversationId = await getOrCreateConversationId(userId);
+  const request = {
+    conversation: conversationId,
+    input: [{ role: "user", content: userMessage }],
+  };
+
+  if (OPENAI_PROMPT_ID) {
+    request.prompt = { id: OPENAI_PROMPT_ID };
+  } else {
+    request.model = OPENAI_MODEL;
+    request.instructions = OPENAI_INSTRUCTIONS;
   }
-  const tid = threadByUser.get(userId);
 
-  await openai.beta.threads.messages.create(tid, { role: "user", content: userMessage });
-  const run = await openai.beta.threads.runs.create(tid, { assistant_id: ASSISTANT_ID, tools: [{ type: "file_search" }] });
-  await retrieveRun(tid, run.id);
+  if (vectorStoreIds.length > 0) {
+    request.tools = [{ type: "file_search", vector_store_ids: vectorStoreIds }];
+  }
 
-  const msgs = await openai.beta.threads.messages.list(tid);
-  const assistantText = msgs.data.find(m => m.role === "assistant")?.content?.[0]?.text?.value || "";
+  const response = await openaiRequest("/responses", request);
+  const assistantText = extractResponseText(response);
+  if (!assistantText) throw new Error("OpenAI returned no assistant text");
 
   logMessage(userId, recordId, "outgoing", assistantText);
 
   const chunks = splitMessage(assistantText);
-  await Promise.all(chunks.map(chunk =>
-    whapi.sendMessageText({ typing_time: 1.5, view_once: false, body: chunk, to: userId })
-      .catch(err => logger.error(`Send error to ${userId}:`, err))
-  ));
+  for (const chunk of chunks) {
+    await whapi.sendMessageText({ typing_time: 1.5, view_once: false, body: chunk, to: userId });
+  }
 
   logger.info(`Response sent to ${userId}`);
 }
