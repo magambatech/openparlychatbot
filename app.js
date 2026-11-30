@@ -231,10 +231,22 @@ async function getOrCreateConversationId(userId) {
   }
 
   const conversationPromise = (async () => {
-    const ref = realtimeDb.ref(`openaiConversations/${userId}`);
+    // Keep all chatbot state beneath the existing logs node. `_meta` is ignored
+    // by the analytics flattener because it has no inbound/outbound messages.
+    const ref = realtimeDb.ref(`logs/${userId}/_meta/openaiConversation`);
     const snapshot = await ref.once("value");
     const stored = snapshot.val();
     if (stored?.conversationId) return stored.conversationId;
+
+    // Preserve continuity for users whose conversation ID was written by the
+    // first Responses API migration. Copy it into logs without deleting data.
+    const legacySnapshot = await realtimeDb.ref(`openaiConversations/${userId}`).once("value");
+    const legacy = legacySnapshot.val();
+    if (legacy?.conversationId) {
+      await ref.set({ conversationId: legacy.conversationId, updatedAt: Date.now() });
+      logger.info("Migrated OpenAI conversation state into logs", { userId });
+      return legacy.conversationId;
+    }
 
     const conversation = await openaiRequest("/conversations", {});
     if (!conversation.id) throw new Error("OpenAI did not return a conversation ID");
