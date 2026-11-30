@@ -13,6 +13,9 @@ const helmet = require("helmet");
 const winston = require("winston");
 const admin = require("firebase-admin");
 const { v4: uuidv4 } = require("uuid");
+const fs = require("fs");
+const { requireBearerToken, verifyWebhook } = require("./lib/security");
+const { isValidPhone, normalizeIncomingMessage } = require("./lib/validation");
 
 // ---------------------
 // Load Environment Variables and Service Account
@@ -26,10 +29,26 @@ const {
   OPENAI_VECTOR_STORE_IDS = "",
   OPENAI_BASE_URL = "https://api.openai.com/v1",
   WHAPI_TOKEN,
+  ANALYTICS_API_TOKEN,
+  WEBHOOK_SECRET,
+  FIREBASE_SERVICE_ACCOUNT_JSON,
+  FIREBASE_SERVICE_ACCOUNT_PATH,
+  FIREBASE_DATABASE_URL = "https://hanzichat-backend-default-rtdb.europe-west1.firebasedatabase.app",
+  CORS_ORIGINS = "",
   PORT = 3000,
   NODE_ENV,
 } = process.env;
-const serviceAccount = require("./creds.json");
+
+function loadServiceAccount() {
+  if (FIREBASE_SERVICE_ACCOUNT_JSON) return JSON.parse(FIREBASE_SERVICE_ACCOUNT_JSON);
+  const credentialPath = FIREBASE_SERVICE_ACCOUNT_PATH || "./creds.json";
+  if (!fs.existsSync(credentialPath)) {
+    throw new Error("Set FIREBASE_SERVICE_ACCOUNT_JSON or FIREBASE_SERVICE_ACCOUNT_PATH");
+  }
+  return JSON.parse(fs.readFileSync(credentialPath, "utf8"));
+}
+
+const serviceAccount = loadServiceAccount();
 
 const vectorStoreIds = OPENAI_VECTOR_STORE_IDS
   .split(",")
@@ -38,6 +57,10 @@ const vectorStoreIds = OPENAI_VECTOR_STORE_IDS
 
 if (!OPENAI_API_KEY) {
   throw new Error("OPENAI_API_KEY is required");
+}
+if (!WHAPI_TOKEN) throw new Error("WHAPI_TOKEN is required");
+if (NODE_ENV === "production" && !ANALYTICS_API_TOKEN) {
+  throw new Error("ANALYTICS_API_TOKEN is required in production");
 }
 if (!OPENAI_PROMPT_ID && !OPENAI_MODEL) {
   throw new Error("Set OPENAI_PROMPT_ID or OPENAI_MODEL");
@@ -51,10 +74,9 @@ if (!OPENAI_PROMPT_ID && vectorStoreIds.length === 0) {
 // ---------------------
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount),
-  databaseURL: "https://hanzichat-backend-default-rtdb.europe-west1.firebasedatabase.app"
+  databaseURL: FIREBASE_DATABASE_URL,
 });
 const realtimeDb = admin.database();
-const firestoreDb = admin.firestore();
 
 // ---------------------
 // Initialize WHAPI
@@ -65,8 +87,15 @@ whapi.auth(WHAPI_TOKEN);
 // Initialize Express App
 // ---------------------
 const app = express();
+app.set("trust proxy", 1);
 app.use(helmet());
-app.use(cors());
+const allowedOrigins = CORS_ORIGINS.split(",").map(origin => origin.trim()).filter(Boolean);
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    return callback(new Error("Origin not allowed"));
+  },
+}));
 app.use(express.json({ limit: "1mb" }));
 
 // ---------------------
@@ -79,22 +108,25 @@ const logger = winston.createLogger({
     winston.format.json()
   ),
   transports: [
-    new winston.transports.File({ filename: "error.log", level: "error" }),
-    new winston.transports.File({ filename: "combined.log" }),
+    new winston.transports.Console(),
   ],
 });
-if (NODE_ENV !== "production") {
-  logger.add(new winston.transports.Console({ format: winston.format.simple() }));
-}
 
 // ---------------------
 // Apply Rate Limiting
 // ---------------------
-app.use(rateLimit({
+const webhookLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 100,
-  message: "Too many requests, please try again later.",
-}));
+  limit: 2000,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+const analyticsLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 
 // ---------------------
 // In-memory Structures
@@ -117,27 +149,27 @@ setInterval(() => {
 // ---------------------
 // Throttled Firebase Logging Queue
 // ---------------------
-const firebaseQueue = asyncLib.queue(async (task, cb) => {
+async function retry(operation, attempts = 3) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try { return await operation(); }
+    catch (error) {
+      lastError = error;
+      if (attempt < attempts) await new Promise(resolve => setTimeout(resolve, 200 * (2 ** (attempt - 1))));
+    }
+  }
+  throw lastError;
+}
+
+const firebaseQueue = asyncLib.queue(async task => {
   const { phone, recordId, direction, text } = task;
   const timestamp = Date.now();
   try {
-    if (direction === "incoming") {
-      await realtimeDb.ref(`logs/${phone}/${recordId}/inbound`).set({ text, timestamp });
-      await firestoreDb
-        .collection("logs").doc(phone)
-        .collection("messages").doc(recordId)
-        .set({ inbound: { text, timestamp } }, { merge: true });
-    } else {
-      await realtimeDb.ref(`logs/${phone}/${recordId}/outbound`).set({ text, timestamp });
-      await firestoreDb
-        .collection("logs").doc(phone)
-        .collection("messages").doc(recordId)
-        .set({ outbound: { text, timestamp } }, { merge: true });
-    }
+    const messageType = direction === "incoming" ? "inbound" : "outbound";
+    await retry(() => realtimeDb.ref(`logs/${phone}/${recordId}/${messageType}`).set({ text, timestamp }));
   } catch (err) {
-    logger.error(`Firebase logging error [${phone}/${recordId}]:`, err);
+    logger.error("Firebase logging failed", { recordId, error: err.message });
   }
-  cb();
 }, 5);
 
 function logMessage(phone, recordId, direction, text) {
@@ -208,7 +240,7 @@ async function getOrCreateConversationId(userId) {
     if (!conversation.id) throw new Error("OpenAI did not return a conversation ID");
 
     await ref.set({ conversationId: conversation.id, updatedAt: Date.now() });
-    logger.info(`New conversation ${conversation.id} for ${userId}`);
+    logger.info("Created OpenAI conversation", { conversationId: conversation.id });
     return conversation.id;
   })().catch(err => {
     conversationByUser.delete(userId);
@@ -235,14 +267,14 @@ function extractResponseText(response) {
 
 function getUserQueue(userId) {
   if (!queuesByUser.has(userId)) {
-    const q = asyncLib.queue(async (task, cb) => {
-      try { await processUserMessage(task.userId, task.userMessage); cb(); }
+    const q = asyncLib.queue(async task => {
+      try { await processUserMessage(task.userId, task.userMessage); }
       catch (e) {
-  console.error("FULL ERROR:", e);
-  logger.error(e.stack || e.message || JSON.stringify(e));
-  cb(e);
-}
+        logger.error("Message processing failed", { error: e.stack || e.message });
+        throw e;
+      }
     }, 1);
+    q.error(error => logger.error("Queued message failed", { error: error.message }));
     queuesByUser.set(userId, q);
   }
   return queuesByUser.get(userId);
@@ -252,7 +284,7 @@ function getUserQueue(userId) {
 // Core Processing
 // ---------------------
 async function processUserMessage(userId, userMessage) {
-  logger.info(`Processing from ${userId}: ${userMessage}`);
+  logger.info("Processing inbound message", { messageLength: userMessage.length });
   const recordId = `${Date.now()}-${uuidv4()}`;
   logMessage(userId, recordId, "incoming", userMessage);
 
@@ -284,47 +316,53 @@ async function processUserMessage(userId, userMessage) {
     await whapi.sendMessageText({ typing_time: 1.5, view_once: false, body: chunk, to: userId });
   }
 
-  logger.info(`Response sent to ${userId}`);
+  logger.info("Response sent", { chunkCount: chunks.length });
 }
 
 // ---------------------
 // Define Routes
 // ---------------------
-app.post("/chat", async (req, res) => {
+app.get("/health", (_req, res) => {
+  res.json({ status: "ok", service: "parlybotbackend" });
+});
+
+app.post("/chat", webhookLimiter, verifyWebhook(WEBHOOK_SECRET), async (req, res) => {
   const { messages } = req.body;
-  if (!Array.isArray(messages) || !messages.length) return res.status(400).json({ error: "Invalid payload" });
+  if (!Array.isArray(messages) || !messages.length || messages.length > 100) {
+    return res.status(400).json({ error: "Invalid payload" });
+  }
   try {
     const results = await Promise.all(messages.map(m => {
       if (m.from_me) return { status: "ignored" };
-      const txt = m.text?.body; const user = m.chat_id.split("@")[0];
-      if (!txt || !user) return { status: "skipped" };
-      getUserQueue(user).push({ userId: user, userMessage: txt });
-      return { status: "queued", user };
+      const normalized = normalizeIncomingMessage(m);
+      if (!normalized) return { status: "skipped" };
+      getUserQueue(normalized.userId).push(normalized);
+      return { status: "queued" };
     }));
     res.json({ summary: { queued: results.filter(r => r.status === "queued").length }, details: results });
   } catch (err) {
-    logger.error("/chat error:", err);
+    logger.error("POST /chat failed", { error: err.message });
     res.status(500).json({ error: "Internal error" });
   }
 });
 
 // Retrieve all message logs
-app.get("/messages", async (req, res) => {
+app.get("/messages", analyticsLimiter, requireBearerToken(ANALYTICS_API_TOKEN), async (req, res) => {
   try {
     const snapshot = await realtimeDb.ref("logs").once("value");
     const logs = snapshot.val() || {};
     res.json({ logs });
   } catch (err) {
-    logger.error("GET /messages error:", err);
+    logger.error("GET /messages failed", { error: err.message });
     res.status(500).json({ error: "Failed to retrieve messages" });
   }
 });
 
 // Retrieve logs for a specific phone
-app.get("/search", async (req, res) => {
+app.get("/search", analyticsLimiter, requireBearerToken(ANALYTICS_API_TOKEN), async (req, res) => {
   const { phone } = req.query;
-  if (!phone) {
-    return res.status(400).json({ error: 'Query parameter "phone" is required' });
+  if (!isValidPhone(phone)) {
+    return res.status(400).json({ error: 'Query parameter "phone" must contain 6 to 20 digits' });
   }
   try {
     const snapshot = await realtimeDb.ref(`logs/${phone}`).once("value");
@@ -334,7 +372,7 @@ app.get("/search", async (req, res) => {
     }
     res.json({ phone, logs });
   } catch (err) {
-    logger.error(`GET /search error for ${phone}:`, err);
+    logger.error("GET /search failed", { error: err.message });
     res.status(500).json({ error: "Failed to retrieve message logs" });
   }
 });
