@@ -14,6 +14,7 @@ const winston = require("winston");
 const admin = require("firebase-admin");
 const { v4: uuidv4 } = require("uuid");
 const fs = require("fs");
+const path = require("path");
 const { requireBearerToken, verifyWebhook } = require("./lib/security");
 const { isValidPhone, normalizeIncomingMessage } = require("./lib/validation");
 
@@ -24,8 +25,6 @@ dotenv.config();
 const {
   OPENAI_API_KEY,
   OPENAI_MODEL,
-  OPENAI_PROMPT_ID,
-  OPENAI_INSTRUCTIONS = "You are a helpful assistant that answers questions about Parliament. Use the supplied knowledge base when it is relevant. If the answer is not in the knowledge base, say that you do not know rather than inventing an answer.",
   OPENAI_VECTOR_STORE_IDS = "",
   OPENAI_BASE_URL = "https://api.openai.com/v1",
   WHAPI_TOKEN,
@@ -38,6 +37,7 @@ const {
   PORT = 3000,
   NODE_ENV,
 } = process.env;
+const OPENAI_INSTRUCTIONS = fs.readFileSync(path.join(__dirname, "PROMPT.md"), "utf8").trim();
 
 function loadServiceAccount() {
   if (FIREBASE_SERVICE_ACCOUNT_JSON) return JSON.parse(FIREBASE_SERVICE_ACCOUNT_JSON);
@@ -62,12 +62,8 @@ if (!WHAPI_TOKEN) throw new Error("WHAPI_TOKEN is required");
 if (NODE_ENV === "production" && !ANALYTICS_API_TOKEN) {
   throw new Error("ANALYTICS_API_TOKEN is required in production");
 }
-if (!OPENAI_PROMPT_ID && !OPENAI_MODEL) {
-  throw new Error("Set OPENAI_PROMPT_ID or OPENAI_MODEL");
-}
-if (!OPENAI_PROMPT_ID && vectorStoreIds.length === 0) {
-  throw new Error("OPENAI_VECTOR_STORE_IDS is required when OPENAI_PROMPT_ID is not set");
-}
+if (!OPENAI_MODEL) throw new Error("OPENAI_MODEL is required");
+if (vectorStoreIds.length === 0) throw new Error("OPENAI_VECTOR_STORE_IDS is required");
 
 // ---------------------
 // Initialize Firebase Admin SDK
@@ -306,12 +302,8 @@ async function processUserMessage(userId, userMessage) {
     input: [{ role: "user", content: userMessage }],
   };
 
-  if (OPENAI_PROMPT_ID) {
-    request.prompt = { id: OPENAI_PROMPT_ID };
-  } else {
-    request.model = OPENAI_MODEL;
-    request.instructions = OPENAI_INSTRUCTIONS;
-  }
+  request.model = OPENAI_MODEL;
+  request.instructions = OPENAI_INSTRUCTIONS;
 
   if (vectorStoreIds.length > 0) {
     request.tools = [{ type: "file_search", vector_store_ids: vectorStoreIds }];

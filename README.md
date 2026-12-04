@@ -7,7 +7,7 @@ WhatsApp chatbot backend for OpenParly. It receives WhatsApp webhook messages, s
 1. Whapi posts message updates to `POST /chat`.
 2. The backend validates and queues inbound text per user to preserve message order.
 3. It reads or creates an OpenAI Conversation ID stored under `logs/{phone}/_meta/openaiConversation`.
-4. It sends the question to `/responses`, optionally using an OpenAI prompt or configured vector stores.
+4. It sends the question to `/responses` with instructions from `PROMPT.md` and File Search configured for the supplied vector stores.
 5. It sends the assistant answer through Whapi and logs both sides under `logs/{phone}/{recordId}/inbound` and `outbound`.
 
 ## API
@@ -19,7 +19,7 @@ WhatsApp chatbot backend for OpenParly. It receives WhatsApp webhook messages, s
 
 ## Configuration
 
-Copy `.env.example` to a private environment file and set required values in your deployment secret store. Configure either `OPENAI_PROMPT_ID` or `OPENAI_MODEL` plus `OPENAI_VECTOR_STORE_IDS`. Also configure `OPENAI_API_KEY`, `WHAPI_TOKEN`, `FIREBASE_SERVICE_ACCOUNT_JSON`, and `ANALYTICS_API_TOKEN`. Set `WEBHOOK_SECRET` to the matching Whapi webhook header when webhook verification is enabled.
+Set `OPENAI_MODEL` and one or more comma-separated `OPENAI_VECTOR_STORE_IDS`, along with `OPENAI_API_KEY`, `WHAPI_TOKEN`, `FIREBASE_SERVICE_ACCOUNT_JSON`, and `ANALYTICS_API_TOKEN`, in your deployment secret store. The backend reads assistant instructions from `PROMPT.md`; update that file to change the bot's behavior. Set `WEBHOOK_SECRET` to the matching Whapi webhook header when webhook verification is enabled.
 
 Never commit real credentials. Render's production service is `parlybotbackend`.
 
